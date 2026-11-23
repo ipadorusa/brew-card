@@ -318,18 +318,30 @@ export const isNum = (v) => typeof v === 'number' && isFinite(v);
 const str = (v) => (v == null ? '' : String(v));
 
 // 주소에서 푼 레시피 객체(FORMAT.md)를 카드 화면용 {o, steps}로 바꾼다. 모양이 틀리면 던진다.
+// 값이 있을 때만 검사한다: g는 유한한 양수, w는 유한한 0 이상, 단계 g는 유한한 0~5000. w·단계 g의 null·생략은 그대로 허용한다.
+const STEP_G_MAX = 5000;
 export function cardOf(o) {
   if (!o || typeof o !== 'object' || !Array.isArray(o.s) || !o.s.length) throw new Error('bad');
+  if (o.g != null && !(isNum(o.g) && o.g > 0)) throw new Error('bad g');
+  if (o.w != null && !(isNum(o.w) && o.w >= 0)) throw new Error('bad w');
   const steps = o.s.map((s) => {
     if (!Array.isArray(s)) throw new Error('bad step');
+    if (s[2] != null && !(isNum(s[2]) && s[2] >= 0 && s[2] <= STEP_G_MAX)) throw new Error('bad step g');
     return { label: str(s[0]).trim(), valve: s[1] === 0 || s[1] === 1 ? s[1] : null, g: isNum(s[2]) ? s[2] : null, act: str(s[3]) };
   });
   return { o, steps };
 }
 
+// 화면에 쓰는 드리퍼 이름. SOLO 카드에 밸브(0/1) 단계가 있으면 SPIN 밸브 레시피이므로 "SOLO SPIN"으로 보인다.
+// QR에 담긴 d는 그대로 "SOLO"다(FORMAT.md). cardOf를 거친 카드({o, steps})를 받는다.
+export function dripperLabel(c) {
+  const d = str(c.o.d);
+  return d === 'SOLO' && c.steps.some((s) => s.valve === 0 || s.valve === 1) ? 'SOLO SPIN' : d;
+}
+
 // 원두량 바꾸기: 물·얼음·바이패스·누적 g만 (g ÷ 원래 g) 비율로 바꾼다. 시각·분쇄·온도·비율 표기는 그대로.
 export function scaleCard(c, g) {
-  if (!isNum(c.o.g) || !isNum(g) || g === c.o.g) return c;
+  if (!isNum(c.o.g) || c.o.g <= 0 || !isNum(g) || g === c.o.g) return c;
   const k = g / c.o.g, sc = (v) => (isNum(v) ? Math.round(v * k) : v);
   // 동작 문구 속 "+30g", "얼음 100g"도 같은 비율로 (안 바꾸면 오른쪽 누적 g와 어긋난다)
   // 맨 앞 "+Ng"는 반올림한 누적 g의 차이로 맞춘다.

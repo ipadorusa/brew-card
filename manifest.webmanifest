@@ -1,7 +1,7 @@
 {
   "name": "브루 카드",
   "short_name": "브루 카드",
-  "description": "QR로 받은 커피 레시피를 보면서 타이머로 내려요.",
+  "description": "QR로 받은 커피 레시피를 보면서 단계별로 내려요.",
   "lang": "ko",
   "start_url": "./",
   "scope": "./",

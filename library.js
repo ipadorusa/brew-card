@@ -31,16 +31,53 @@ function save(k, v) {
   try { localStorage.setItem(KEY + k, JSON.stringify(v)); return true; } catch { return false; }
 }
 function drop(k) { try { localStorage.removeItem(KEY + k); } catch { /* 없음 */ } }
-function cacheKeys() {
-  try { return Object.keys(localStorage).filter((k) => k.startsWith(KEY + 'blob:')); } catch { return []; }
+// 저장된 키 중 KEY + prefix 로 시작하는 것(전체 키 이름)
+function keysWith(prefix) {
+  try { return Object.keys(localStorage).filter((k) => k.startsWith(KEY + prefix)); } catch { return []; }
 }
+function cacheKeys() { return keysWith('blob:'); }
+function rm(fullKey) { try { localStorage.removeItem(fullKey); } catch { /* 없음 */ } }
 
 const cfg = () => ({ repo: DEFAULT_REPO, branch: 'main', token: '', ...load('cfg', {}) });
 
 // ---------- 데이터 소스 ----------
 
+// e.kind: 'auth' 401 · 'rate' 요청 한도(429, x-ratelimit-remaining: 0, retry-after) · 'perm' 403(한도 아님)·404 · 'server' 5xx · 'client' 그 밖의 4xx.
+// 우선순위는 rate → auth → perm → server → client. HTTP가 아닌 예외에는 kind가 없다.
+function kindOf(status, rateLimited) {
+  if (rateLimited || status === 429) return 'rate';
+  if (status === 401) return 'auth';
+  if (status === 403 || status === 404) return 'perm';
+  if (status >= 500) return 'server';
+  return 'client';
+}
+
 class HttpError extends Error {
-  constructor(status, msg) { super(msg); this.status = status; }
+  constructor(status, msg, { rateLimited = false, kind } = {}) {
+    super(msg);
+    this.status = status;
+    this.rateLimited = !!rateLimited || status === 429;
+    this.kind = kind ?? kindOf(status, this.rateLimited);
+  }
+}
+
+// 응답은 왔지만 읽을 수 없는 경우(JSON·base64 해독 실패, 모양이 다름). 인터넷 연결 문제와 구분해 보여 준다.
+class ResponseError extends Error {}
+
+function httpMessage(status, kind) {
+  if (kind === 'rate') return 'GitHub 요청 한도에 걸렸어요. 잠시 뒤 ↻를 눌러 주세요.';
+  if (kind === 'auth') return '토큰이 맞지 않거나 만료됐어요.';
+  if (status === 404) return '저장소를 찾을 수 없어요. 토큰에 이 저장소 읽기 권한이 있는지 확인해 주세요.';
+  if (kind === 'perm') return 'GitHub이 요청을 막았어요. 토큰에 이 저장소 읽기 권한이 있는지 확인해 주세요.';
+  if (kind === 'server') return `GitHub 서버가 응답하지 못했어요(${status}). 잠시 뒤 ↻를 눌러 주세요.`;
+  return `GitHub 응답 ${status}`;
+}
+
+// 사람이 읽는 일반 글자(호출자가 esc). 설정 링크는 호출자가 따로 그린다.
+function plainError(e) {
+  if (e instanceof HttpError) return e.message;
+  if (e instanceof ResponseError) return '응답을 읽지 못했어요. 잠시 뒤 ↻를 눌러 주세요.';
+  return '인터넷에 연결되지 않았어요.';
 }
 
 const localBase = (() => {
@@ -68,13 +105,13 @@ async function gh(path, body, method = body ? 'POST' : 'GET') {
     cache: 'no-store',
   });
   if (!res.ok) {
-    const msg = res.status === 401 ? '토큰이 맞지 않거나 만료됐어요.'
-      : res.status === 404 ? '저장소를 찾을 수 없어요. 토큰에 이 저장소 읽기 권한이 있는지 확인해 주세요.'
-      : res.status === 403 ? 'GitHub이 요청을 막았어요(권한 또는 요청 한도). 잠시 뒤 다시 해 주세요.'
-      : `GitHub 응답 ${res.status}`;
-    throw new HttpError(res.status, msg);
+    const header = (name) => String(res.headers?.get?.(name) ?? '').trim();
+    const rateLimited = res.status === 429 || header('x-ratelimit-remaining') === '0' || header('retry-after') !== '';
+    const kind = kindOf(res.status, rateLimited);
+    throw new HttpError(res.status, httpMessage(res.status, kind), { rateLimited, kind });
   }
-  return res.status === 204 ? null : res.json();
+  if (res.status === 204) return null;
+  try { return await res.json(); } catch (e) { throw e?.name === 'SyntaxError' ? new ResponseError('json') : e; }
 }
 
 // 파일 목록: [{path, sha}] (beans/*.md, recipes/*.md)
@@ -92,6 +129,7 @@ async function fetchTree() {
   }
   const { repo, branch } = cfg();
   const t = await gh(`/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`);
+  if (!Array.isArray(t?.tree)) throw new ResponseError('tree');
   const files = t.tree
     .filter((x) => x.type === 'blob' && /^(beans|recipes)\/[^/]+\.md$/.test(x.path))
     .map((x) => ({ path: x.path, sha: x.sha }));
@@ -105,95 +143,324 @@ function b64ToText(b64) {
   return new TextDecoder().decode(bytes);
 }
 
+// ---------- 오프라인 사본 ----------
+// blob:<sha> 는 파일 내용, latest:<저장소>@<브랜치>:<경로> 는 그 경로에 마지막으로 받아 둔 sha다.
+// 새 blob을 받지 못해도(오프라인·한도·서버 오류) 그 경로의 마지막 blob으로 연다.
+
+const blobStored = (sha) => { try { return localStorage.getItem(KEY + 'blob:' + sha) !== null; } catch { return false; } };
+const latestKey = (path, c = cfg()) => `latest:${c.repo}@${c.branch}:${path}`;
+
+// 새 sha의 blob이 없을 때 쓸 이 경로의 이전 내용 { sha: 이전 sha, text }. 없으면 null.
+function oldCopy(path, sha, c = cfg()) {
+  const prev = load(latestKey(path, c));
+  if (typeof prev !== 'string' || prev === sha) return null;
+  const text = load(`blob:${prev}`);
+  return typeof text === 'string' ? { sha: prev, text } : null;
+}
+function hasOldCopy(path, sha) {
+  const prev = load(latestKey(path));
+  return typeof prev === 'string' && prev !== sha && blobStored(prev);
+}
+function rememberLatest(path, sha, c = cfg()) {
+  const k = latestKey(path, c);
+  if (load(k) !== sha) save(k, sha);
+}
+
+// latest를 두기 전의 판이 tree·blob만 남긴 기기: 그 목록의 경로→sha 쌍으로 빠진 latest를 채운다(blob이 실제로 있는 것만).
+// 그래야 목록이 새 sha로 바뀐 뒤 새 파일을 못 받아도 이미 받아 둔 blob으로 열 수 있다. 이미 있는 latest는 건드리지 않는다.
+function migrateLatest(tree, c = cfg()) {
+  for (const f of Array.isArray(tree?.files) ? tree.files : []) {
+    if (typeof f?.path !== 'string' || typeof f?.sha !== 'string') continue;
+    const k = latestKey(f.path, c);
+    if (load(k) == null && blobStored(f.sha)) save(k, f.sha);
+  }
+}
+
+// 새 목록에 없고 어느 경로의 latest도 아닌 blob을 지운다(저장 공간이 모자랄 때). 지운 개수를 돌려준다.
+function evictUnused() {
+  const keep = new Set((state.tree?.files || []).map((f) => KEY + 'blob:' + f.sha));
+  for (const k of keysWith('latest:')) {
+    const sha = load(k.slice(KEY.length));
+    if (typeof sha === 'string') keep.add(KEY + 'blob:' + sha);
+  }
+  let n = 0;
+  for (const k of cacheKeys()) if (!keep.has(k)) { rm(k); n++; }
+  return n;
+}
+
+// blob과 경로별 latest를 저장한다. 공간이 모자라 실패하면 쓸모없는 blob을 지우고 한 번만 다시 시도한다.
+function storeBlob(path, sha, text, c) {
+  let ok = save(`blob:${sha}`, text);
+  if (!ok) { evictUnused(); ok = save(`blob:${sha}`, text); }
+  if (ok) save(latestKey(path, c), sha);
+  return ok;
+}
+
+// 새 목록의 모든 파일이 실제로 저장된 것을 확인한 뒤에만, 목록에 없는 blob·latest를 지운다. 하나라도 비면 건너뛴다(다음 동기화 때 다시).
+function pruneBlobs(tree) {
+  if (!tree.files.length || !tree.files.every((f) => typeof load(`blob:${f.sha}`) === 'string')) return false;
+  const keepBlob = new Set(tree.files.map((f) => KEY + 'blob:' + f.sha));
+  for (const k of cacheKeys()) if (!keepBlob.has(k)) rm(k);
+  const c = cfg();
+  const keepLatest = new Set(tree.files.map((f) => KEY + latestKey(f.path, c)));
+  for (const k of keysWith('latest:')) if (!keepLatest.has(k)) rm(k);
+  return true;
+}
+
+// 토큰 지우기: blob·latest 모두. 저장소 변경: latest만(옛 blob은 새 목록을 다 받은 뒤 pruneBlobs가 지운다).
+function dropCopies({ blobs = true } = {}) {
+  for (const k of keysWith('latest:')) rm(k);
+  if (blobs) for (const k of cacheKeys()) rm(k);
+}
+
+// 원두 추가 화면의 임시 저장은 저장소·브랜치마다 따로 둔다(draft:<저장소>@<브랜치>). repo를 주면 그 저장소 것만,
+// 없으면 전부 지운다. 임시 저장이 저장소별로 나뉘기 전의 전역 draft 키는 어느 쪽이든 지운다(읽지는 않는다).
+const draftKeyOf = (c = cfg()) => `draft:${c.repo}@${c.branch}`;
+function dropDrafts(repo) {
+  drop('draft');
+  for (const k of keysWith(repo ? `draft:${repo}@` : 'draft:')) rm(k);
+}
+
+// 경로마다 readFile이 마지막으로 돌려준 사본 { sha, text, fallback(이전에 받아 둔 내용인가) }.
+// 화면은 그린 직후 noteRendered로 자기가 그린 것만 rendered(지금 화면에 실제로 그려진 사본)에 옮긴다. 미리 받기·나이 계산 같은
+// 화면 밖 읽기는 rendered를 바꾸지 않으므로, "새 blob은 저장됐지만 화면은 아직 이전 내용"인 때를 저장 상태가 아니라 이 기록으로 알아낸다.
+const served = new Map();
+const rendered = new Map();
+// gen: 읽기를 시작한 때의 설정 세대. 그 사이 설정이 바뀌었으면(토큰 지우기 포함) 늦게 온 본문을 기록하지 않는다.
+const serve = (path, sha, text, fallback, gen = cfgGen) => { if (gen === cfgGen) served.set(path, { sha, text, fallback }); return text; };
+
 const pending = new Map();
 async function readFile(path) {
   const f = state.tree?.files.find((x) => x.path === path);
   if (!f) throw new HttpError(404, `파일이 없어요: ${path}`);
   if (localBase) return (await fetch(`${localBase}${path}`, { cache: 'no-store' })).text();
+  const gen0 = cfgGen;
   const hit = load(`blob:${f.sha}`);
-  if (hit != null) return hit;
-  if (!pending.has(f.sha)) {
-    pending.set(f.sha, (async () => {
-      const { repo, token } = cfg();
-      const b = await gh(`/repos/${repo}/git/blobs/${f.sha}`);
-      const text = b.encoding === 'base64' ? b64ToText(b.content) : b.content;
-      if (cfg().repo === repo && cfg().token === token) save(`blob:${f.sha}`, text);
-      return text;
-    })().finally(() => pending.delete(f.sha)));
+  if (hit != null) { rememberLatest(path, f.sha); return serve(path, f.sha, hit, false, gen0); }
+  // 같은 세대의 같은 파일만 한 요청으로 합친다. 설정(토큰·저장소)이 바뀐 뒤의 읽기는 옛 세대의 요청(옛 토큰, 결과도 저장되지 않는다)에
+  // 얹히지 않고 새로 받는다. 끝난 요청은 자기가 등록한 항목만 지운다.
+  const id = `${cfgGen}\n${f.sha}\n${path}`;
+  let p = pending.get(id);
+  if (!p) {
+    p = downloadBlob(path, f.sha).finally(() => { if (pending.get(id) === p) pending.delete(id); });
+    pending.set(id, p);
   }
-  return pending.get(f.sha);
+  const r = await p;
+  return serve(path, r.sha, r.text, r.fallback, gen0);
+}
+
+// 화면이 path의 text를 그렸다. readFile이 방금 돌려준 사본과 같은 글자일 때만(그 사이 다른 읽기가 덮었을 수 있다) 기록하고,
+// 이전 내용인지 여부가 바뀌었으면 상태줄을 다시 그린다. 시험에서 readFile을 바꿔 끼운 화면은 기록이 없다.
+function noteRendered(path, text) {
+  const was = !!rendered.get(path)?.fallback;
+  const s = served.get(path);
+  if (s && s.text === text) rendered.set(path, { sha: s.sha, fallback: s.fallback }); else rendered.delete(path);
+  if (was !== !!rendered.get(path)?.fallback) setStatus();
+}
+
+// 받은 결과 { text, sha(내용의 sha), fallback }. 새 내용을 못 받아 이전에 받아 둔 내용으로 연 것이면 fallback이다.
+async function downloadBlob(path, sha) {
+  const asked = cfg(), gen = cfgGen;
+  // 받는 사이 토큰·저장소가 바뀌었거나 토큰을 지웠으면 늦게 온 응답은 저장하지 않는다(지운 비공개 내용이 다시 저장되지 않게).
+  const same = () => gen === cfgGen && sameCfg(asked, cfg());
+  let text;
+  try {
+    const b = await gh(`/repos/${asked.repo}/git/blobs/${sha}`);
+    try { text = b.encoding === 'base64' ? b64ToText(b.content) : b.content; } catch { throw new ResponseError('blob'); }
+    if (typeof text !== 'string') throw new ResponseError('blob');
+  } catch (e) {
+    const old = same() ? oldCopy(path, sha, asked) : null;
+    if (old == null) throw e;
+    setStatus(); // 이전에 받아 둔 내용으로 연다는 표시
+    return { text: old.text, sha: old.sha, fallback: true };
+  }
+  if (same()) { storeBlob(path, sha, text, asked); setStatus(); }
+  return { text, sha, fallback: false };
 }
 
 // ---------- 상태와 동기화 ----------
 
-const state = { tree: load('tree'), syncing: false, caching: false, error: null };
+const state = { tree: load('tree'), syncing: false, caching: false, error: null, errorKind: null, restore: null };
+if (!localBase) migrateLatest(state.tree); // 시작할 때: 옛 판이 남긴 저장 상태의 빠진 latest를 채운다
 let prefetchRun = 0;
 // route()가 화면을 바꿀 때마다 올린다. 파일을 기다리는 사이 다른 화면으로 옮겼으면 늦게 온 결과는 버린다.
 let screen = 0;
+// 설정 저장·토큰 지우기·저장소 변경 때마다 올린다. 동기화·받기·설정 화면의 늦은 결과는 세대가 같을 때만 반영한다.
+let cfgGen = 0;
+// 동기화 실행 번호(마지막 실행만 결과를 반영한다)와 진행 중인 실행(같은 세대의 중복 호출은 하나로 합친다).
+let syncRun = 0;
+let inflight = null;
+const sameCfg = (a, b) => a.token === b.token && a.repo === b.repo && a.branch === b.branch;
+
+// 설정이 바뀌었다: 진행 중이던 동기화·미리 받기는 옛 것이 된다.
+function bumpCfg() {
+  cfgGen++; syncRun++; inflight = null; prefetchRun++;
+  served.clear(); rendered.clear(); // 지운 연결의 본문을 메모리에도 남기지 않는다(늦게 끝나는 읽기는 serve가 세대로 거른다)
+  state.syncing = false; state.caching = false;
+  setStatus();
+}
+
+// 상태줄: 글자는 textContent(낭독 영역). 설정 링크는 따로 덧붙이고, 진행 숫자는 aria-hidden 스팬에만 둬서 파일마다 낭독되지 않게 한다.
+// 글자가 그대로면 다시 그리지 않아 live 영역이 다시 낭독되지 않는다.
+let painted = '';
+function paintStatus(cls, text, { link = false, progress = '' } = {}) {
+  const s = $('status');
+  s.className = cls;
+  const sig = `${text}\n${link ? 'L' : ''}${progress ? 'P' : ''}`;
+  if (sig !== painted) {
+    painted = sig;
+    s.innerHTML = '';
+    s.textContent = text;
+    if (link) s.insertAdjacentHTML('beforeend', ' <a href="#/settings">⚙ 설정에서 새 토큰 넣기</a>');
+    if (progress) s.insertAdjacentHTML('beforeend', ' <span id="statusProg" aria-hidden="true"></span>');
+  }
+  if (progress) $('statusProg').textContent = progress;
+}
 
 function setStatus() {
-  const s = $('status');
-  s.className = 'status';
-  if (localBase) { s.textContent = `개발 모드: ${localBase} 에서 읽는 중`; return; }
-  if (state.syncing) { s.textContent = 'GitHub에서 받는 중…'; return; }
+  if (localBase) { paintStatus('status', `개발 모드: ${localBase} 에서 읽는 중`); return; }
+  if (state.syncing) { paintStatus('status', 'GitHub에서 받는 중…'); return; }
   const at = state.tree?.at ? new Date(state.tree.at) : null;
   const when = at ? at.toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  const progress = state.caching && state.tree ? `${blobCounts(state.tree).stored}/${state.tree.files.length}` : '';
   if (state.error) {
-    s.className = 'status warn';
-    s.textContent = (at ? `${state.error} ${when}에 받은 내용을 보여줘요.` : state.error) + offlineStatus();
+    paintStatus('status warn', (at ? `${state.error} ${when}에 받은 내용을 보여줘요.` : state.error) + offlineStatus(), { link: state.errorKind === 'auth', progress });
     return;
   }
-  s.textContent = (at ? `GitHub ${cfg().branch} · ${when} 기준` : '') + offlineStatus();
+  paintStatus('status', (at ? `GitHub ${cfg().branch} · ${when} 기준` : '') + offlineStatus(), { progress });
+}
+
+function blobCounts(tree) {
+  let stored = 0;
+  for (const f of tree.files) if (blobStored(f.sha)) stored++;
+  return { total: tree.files.length, stored };
 }
 
 function offlineStatus() {
   if (!state.tree) return '';
-  const total = state.tree.files.length;
-  const stored = state.tree.files.filter((f) => typeof load(`blob:${f.sha}`) === 'string').length;
+  if (state.caching) return ' · 오프라인 자료 저장 중'; // 진행 숫자는 setStatus가 aria-hidden 스팬에 따로 둔다
+  const { total, stored } = blobCounts(state.tree);
   const treeStored = load('tree')?.sha === state.tree.sha;
-  if (state.caching) return ` · 오프라인 자료 저장 중 ${stored}/${total}`;
-  return stored === total && total > 0 && treeStored
-    ? ' · 오프라인 자료 모두 저장됨'
-    : ` · 오프라인 자료 일부 저장됨 ${stored}/${total}${treeStored ? '' : ' (목록 저장 안 됨)'}`;
+  const old = oldCopyCount(state.tree);
+  const oldNote = old ? ` · ${old}개 파일은 이전에 받아 둔 내용` : '';
+  if (stored === total && total > 0 && treeStored) return ' · 오프라인 자료 모두 저장됨' + oldNote;
+  return ` · 오프라인 자료 일부 저장됨 ${stored}/${total}${treeStored ? '' : ' (목록 저장 안 됨)'}${oldNote}`;
 }
 
-async function sync({ force = false } = {}) {
-  if (!localBase && !cfg().token) return;
-  const asked = cfg();
+// 이전에 받아 둔 내용으로 열리거나 열려 있는 파일 수: 새 blob은 없고 이전 사본이 있는 파일(열면 이전 내용이 나온다)과,
+// 지금 화면이 이전 내용으로 그린 파일(새 blob이 나중에 저장됐어도 화면이 다시 그려질 때까지는 이전 내용이 보인다).
+function oldCopyCount(tree) {
+  let n = 0;
+  for (const f of tree.files) {
+    const shown = rendered.get(f.path);
+    if ((!blobStored(f.sha) && hasOldCopy(f.path, f.sha)) || (shown?.fallback && shown.sha !== f.sha)) n++;
+  }
+  return n;
+}
+
+// 지금 화면이 보여 주는 파일(원두 상세·문서). 아니면 null.
+function viewedPath() {
+  const m = /^#\/(bean|doc)\/(.+)$/.exec(location.hash);
+  if (!m) return null;
+  try { const arg = decodeURIComponent(m[2]); return m[1] === 'bean' ? `beans/${arg}` : arg; } catch { return null; }
+}
+
+// 지금 화면의 모양을 정하는 파일들: 원두 상세·문서는 그 파일, 원두 목록은 INDEX.md, 구매 후보는 WISHLIST.md, 그 밖은 없음.
+function screenFiles() {
+  const path = viewedPath();
+  if (path !== null) return [path];
+  const kind = location.hash.replace(/^#\/?/, '').split('/')[0];
+  if (kind === 'wish') return ['beans/WISHLIST.md'];
+  return ['docs', 'settings', 'add'].includes(kind) ? [] : ['beans/INDEX.md'];
+}
+
+// 화면이 이 목록의 새 사본이 아니라 이전에 받아 둔 사본으로 그려져 있나(새 사본이 이제 들어왔다면 다시 그려 바꿀 수 있다).
+// 화면이 그린 사본의 기록(rendered)이 있으면 그것으로, 없으면(그리기 전·기록을 못 남긴 화면) 저장 상태로 본다: 새 blob은 없고 이전 사본이 있다.
+function showsOldCopy(next, path) {
+  const file = next.files.find((f) => f.path === path);
+  if (!file || localBase) return false;
+  const shown = rendered.get(path);
+  // 기록이 있으면: 그린 사본이 새 사본이 아니고, 그 새 사본이 이제 저장돼 있을 때만 다시 그린다. 아직 못 받았다면 다시 그려도 같은
+  // 이전 내용이 나올 뿐이라 동기화마다 화면(펼친 목록·입력 중인 검색)만 흐트러진다. 받기는 미리 받기가 이어서 시도한다.
+  return shown ? shown.sha !== file.sha && blobStored(file.sha) : !blobStored(file.sha) && hasOldCopy(path, file.sha);
+}
+
+// 동기화가 끝난 뒤 지금 화면을 다시 그려야 하나. 입력 중인 폼(추가·설정)은 다시 그리지 않는다.
+// 목록·가이드 화면은 목록이 바뀌었을 때, 원두 상세·문서는 그 파일의 sha가 바뀌었거나 목록에서 사라졌을 때.
+// 이전에 받아 둔 내용으로 그린 화면은 sha가 그대로여도 그 새 blob이 이제 저장돼 있으면 다시 그린다(아직 못 받았으면 force일 때만).
+// 이전 그리기가 오류·불러오는 중이었다면 force 동기화는 sha가 같아도 다시 그려 복구한다.
+function needsRedraw(prev, next, force) {
+  if (/^#\/(add|settings)\b/.test(location.hash)) return false;
+  if (!prev) return true;
+  if (force && view.innerHTML.includes('class="empty"')) return true;
+  // 사용자가 ↻로 다시 받으라고 했다: 이전 내용으로 그린 화면은 새 blob이 아직 없어도 다시 그려 받기를 시도한다.
+  if (force && screenFiles().some((p) => rendered.get(p)?.fallback)) return true;
+  const path = viewedPath();
+  if (path === null) return prev.sha !== next.sha || screenFiles().some((p) => showsOldCopy(next, p));
+  const before = prev.files.find((f) => f.path === path)?.sha;
+  const file = next.files.find((f) => f.path === path);
+  return before !== file?.sha || showsOldCopy(next, path);
+}
+
+// 같은 세대의 중복 호출은 하나로 합치고 force는 OR로 합친다. 세대가 바뀌었으면 새 실행을 보장한다.
+function sync({ force = false } = {}) {
+  if (!localBase && !cfg().token) return Promise.resolve();
+  if (inflight && inflight.gen === cfgGen) {
+    inflight.force = inflight.force || force;
+    return inflight.promise;
+  }
+  const run = { id: ++syncRun, gen: cfgGen, force, asked: cfg(), promise: null };
+  inflight = run;
   state.syncing = true; setStatus();
+  run.promise = syncOnce(run);
+  return run.promise;
+}
+
+async function syncOnce(run) {
+  // 요청한 뒤 토큰·저장소·브랜치가 바뀌었거나 연결을 지웠거나 더 새 실행이 있으면 옛 응답은 버린다(지운 비공개 목록이 다시 저장되지 않게).
+  const live = () => run.id === syncRun && run.gen === cfgGen && sameCfg(run.asked, cfg());
   try {
     const t = await fetchTree();
-    // 요청한 뒤 토큰·저장소·브랜치가 바뀌었거나 연결을 지웠으면 옛 응답은 버린다(지운 비공개 목록이 다시 저장되지 않게).
-    const now = cfg();
-    if (now.token !== asked.token || now.repo !== asked.repo || now.branch !== asked.branch) return;
-    const changed = !state.tree || state.tree.sha !== t.sha || force;
+    if (!live()) return;
+    const prev = state.tree;
+    if (!localBase) migrateLatest(prev); // 이전 목록을 새 목록으로 바꾸기 전에: 새 파일을 못 받을 때 쓸 이전 사본의 latest를 채워 둔다
     state.tree = { ...t, at: Date.now() };
-    state.error = null;
-    if (!localBase) {
-      save('tree', state.tree);
-      const keep = new Set(t.files.map((f) => KEY + 'blob:' + f.sha));
-      for (const k of cacheKeys()) if (!keep.has(k)) { try { localStorage.removeItem(k); } catch { /* 없음 */ } }
-    }
-    if (changed && !/^#\/(add|settings)\b/.test(location.hash)) route(); // 입력 중인 폼은 다시 그리지 않는다
-    else if (/^#\/add\b/.test(location.hash)) state.fillBeans?.(); // 추가 화면은 다시 그리지 않고 기존 원두 목록만 채운다
-    prefetch();
+    state.error = null; state.errorKind = null;
+    if (!localBase) save('tree', state.tree);
+    if (needsRedraw(prev, state.tree, run.force)) {
+      state.restore = { hash: location.hash, y: window.scrollY || 0 }; // showBean·showDoc가 같은 화면일 때 스크롤을 되돌린다
+      route({ background: true });
+    } else if (/^#\/add\b/.test(location.hash)) state.fillBeans?.(); // 추가 화면은 다시 그리지 않고 기존 원두 목록만 채운다
+    Promise.resolve(prefetch()).catch(() => {});
   } catch (e) {
-    state.error = e instanceof HttpError ? e.message : '인터넷에 연결되지 않았어요.';
+    if (!live()) return;
+    state.error = plainError(e);
+    state.errorKind = e instanceof HttpError ? e.kind : null;
     if (!state.tree) {
-      if (e.status === 401 || e.status === 404) location.hash = '#/settings';
-      else route();
+      if (e?.status === 401 || e?.status === 404) location.hash = '#/settings';
+      else route({ background: true });
     }
   } finally {
-    state.syncing = false; setStatus();
+    if (inflight === run) inflight = null;
+    if (run.id === syncRun) { state.syncing = false; setStatus(); }
   }
 }
 
+// 백그라운드 다시 그리기가 두고 간 스크롤 위치. 같은 화면(해시)일 때만 쓰고, 읽는 즉시 비운다.
+function restoreY() {
+  const r = state.restore;
+  state.restore = null;
+  return r && r.hash === location.hash && Number.isFinite(r.y) ? r.y : 0;
+}
+
 // 오프라인에서도 열리게 원두 파일을 먼저, 가이드를 다음으로 모두 받아 둔다. 바뀐 파일만 새로 받는다.
+// 다 받아 저장한 것을 확인한 뒤에만 목록에 없는 옛 blob을 지운다.
 async function prefetch() {
   if (localBase || !state.tree) return;
-  const run = ++prefetchRun, tree = state.tree;
+  const run = ++prefetchRun, tree = state.tree, gen = cfgGen;
   const want = tree.files.map((f) => f.path).sort((a, b) => b.startsWith('beans/') - a.startsWith('beans/'));
   state.caching = true; setStatus();
+  let done = false;
   try {
     for (const p of want) {
       if (run !== prefetchRun || state.tree !== tree) return;
@@ -201,8 +468,13 @@ async function prefetch() {
       if (run !== prefetchRun || state.tree !== tree) return;
       setStatus();
     }
+    done = true;
   } finally {
-    if (run === prefetchRun) { state.caching = false; setStatus(); }
+    if (run === prefetchRun) {
+      state.caching = false;
+      if (done && gen === cfgGen) pruneBlobs(tree);
+      setStatus();
+    }
   }
 }
 
@@ -350,7 +622,10 @@ async function cardUrl(obj) {
 
 async function openCard(obj) {
   if (typeof CompressionStream === 'undefined') { alert('이 브라우저에서는 브루 카드를 만들 수 없어요. Safari나 브라우저를 최신 버전으로 업데이트한 뒤 다시 열어 주세요.'); return; }
-  location.href = await cardUrl(obj);
+  const url = await cardUrl(obj);
+  // 카드 화면의 "← 원두 노트" 링크가 쓴다(card.js). 저장하지 못해도 이동은 막지 않는다.
+  try { sessionStorage.setItem('fromLib', location.href); } catch { /* 없음 */ }
+  location.href = url;
 }
 
 const grind = (c, z) => { const a = Array.isArray(c) ? c : [c]; return `C${a.join('~')} / ZP6 ${z || a.map(zp6Of).join('~')}`; };
@@ -387,7 +662,10 @@ function empty(title, msg) {
   return `<div class="empty"><div aria-hidden="true" style="font-size:40px">☕</div><b>${esc(title)}</b><p>${msg}</p></div>`;
 }
 
-const errText = (e) => (e instanceof HttpError ? e.message : '인터넷에 연결되지 않았어요. 아직 받아 두지 않은 내용은 연결된 뒤에 열 수 있어요.');
+// 화면에 쓰는 일반 글자(호출자가 esc). 설정 링크는 호출자가 따로 그린다. 응답을 읽지 못한 경우는 인터넷 연결 문제와 구분한다.
+const errText = (e) => (e instanceof HttpError ? e.message
+  : e instanceof ResponseError ? plainError(e)
+  : '인터넷에 연결되지 않았어요. 아직 받아 두지 않은 내용은 연결된 뒤에 열 수 있어요.');
 
 function loading() {
   return state.error ? empty('불러오지 못했어요', `${esc(state.error)} 위의 ↻ 를 눌러 다시 받아 주세요.`) : empty('불러오는 중', 'GitHub에서 받고 있어요.');
@@ -409,22 +687,49 @@ function rowsOf(text) {
 const fileOf = (cell) => (/\(([^)]+\.md)\)/.exec(cell) || /([\w.-]+\.md)/.exec(cell) || [])[1];
 const plain = (cell) => cell.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
 
+// 검색: 공백으로 나눈 말을 모두 포함해야 한다(AND). 찾는 열은 아래 여섯 개뿐이다(드리퍼·파일·상태·날짜는 제외).
+const SEARCH_COLS = ['로스터리', '원두', '농장/생산자', '품종', '가공', '로스팅'];
+// 같은 말의 한글·영어 표기. 어느 쪽으로 찾아도 서로 찾는다.
+const SEARCH_ALIASES = [['게이샤', 'geisha', 'gesha'], ['워시드', 'washed'], ['내추럴', 'natural'], ['허니', 'honey']];
+const aliasesOf = (token) => SEARCH_ALIASES.find((g) => g.includes(token)) || [token];
+
+function matchesQuery(row, query) {
+  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+  const hay = SEARCH_COLS.map((c) => plain(row[c] || '')).join(' ').toLowerCase();
+  return tokens.every((t) => aliasesOf(t).some((a) => hay.includes(a)));
+}
+
+// 갱신일이 같으면 색인에서 나중에 추가된 행이 먼저
+function sortRows(rows) {
+  const order = new Map(rows.map((r, k) => [r, k]));
+  return rows.sort((a, b) => (b['갱신일'] || '').localeCompare(a['갱신일'] || '') || order.get(b) - order.get(a));
+}
+
+// 다섯 드리퍼를 모두 안내하는 원두는 목록 줄에 드리퍼를 또 쓰지 않는다(전부 같은 글이라 정보가 없다).
+const ALL_DRIPPERS = ['V60 Switch', 'V60', 'OREA O1', '그레이카노', 'SOLO'];
+function hasAllDrippers(cell) {
+  const names = new Set(plain(cell || '').replace(/\([^)]*\)/g, '').split(',').map((e) => e.trim().replace(/\s*(ICE\/HOT|HOT\/ICE|ICE|HOT)$/, '').trim()));
+  return ALL_DRIPPERS.every((d) => names.has(d));
+}
+
 async function showBeans() {
   setTab('beans');
   if (needSetup()) return;
   if (!state.tree) { view.innerHTML = loading(); return; }
-  let rows = [];
+  let rows = [], indexText = '';
   const seq = screen;
-  try { rows = rowsOf(await readFile('beans/INDEX.md')); } catch (e) { if (seq === screen) view.innerHTML = empty('원두 색인을 못 읽었어요', esc(errText(e))); return; }
+  try { indexText = await readFile('beans/INDEX.md'); rows = rowsOf(indexText); } catch (e) { if (seq === screen) { rendered.delete('beans/INDEX.md'); view.innerHTML = empty('원두 색인을 못 읽었어요', esc(errText(e))); } return; }
   if (seq !== screen) return;
   const listed = new Set(rows.map((r) => fileOf(r['파일'] || '')).filter(Boolean));
   for (const f of state.tree.files) {
     const name = f.path.slice(6);
     if (f.path.startsWith('beans/') && !NON_BEAN.has(name) && !listed.has(name)) rows.push({ '원두': name.replace(/\.md$/, ''), '파일': name, '로스터리': '색인에 없음' });
   }
-  rows.sort((a, b) => (b['갱신일'] || '').localeCompare(a['갱신일'] || ''));
+  sortRows(rows);
 
-  view.innerHTML = `<input class="search" id="q" type="search" placeholder="로스터리, 원두, 농장, 품종, 가공으로 찾기" aria-label="원두 찾기" value="${esc(load('q', '') || '')}"><ul class="cards" id="list"></ul>`;
+  view.innerHTML = `<input class="search" id="q" type="search" placeholder="로스터리, 원두, 농장, 품종, 가공으로 찾기" aria-label="원두 찾기" value="${esc(load('q', '') || '')}"><p class="filter-result" id="qresult" role="status" hidden><span id="qcount"></span> · <button type="button" class="linkbtn" id="qclear" aria-label="검색어 지우기">지우기</button></p><ul class="cards" id="list"></ul>`;
+  noteRendered('beans/INDEX.md', indexText);
   const list = $('list');
   const done = (r) => /다 마심/.test(r['상태'] || '');
   const item = (r) => {
@@ -436,13 +741,16 @@ async function showBeans() {
       <span class="nm">${esc(plain(r['원두'] || ''))}</span>
       ${meta ? `<p class="meta">${esc(meta)}</p>` : ''}
       ${r['로스팅'] ? `<p class="meta">로스팅 ${esc(plain(r['로스팅']))} <span class="age" data-file="${esc(file || '')}"></span></p>` : `<p class="meta age" data-file="${esc(file || '')}"></p>`}
-      <span class="foot"><span>${esc(plain(r['드리퍼 · 음료'] || ''))}</span><span>${star} ${esc(r['갱신일'] || '')}</span></span>
+      <span class="foot"><span>${hasAllDrippers(r['드리퍼 · 음료']) ? '' : esc(plain(r['드리퍼 · 음료'] || ''))}</span><span>${star} ${esc(r['갱신일'] || '')}</span></span>
     </a></li>`;
   };
   const draw = () => {
-    const q = $('q').value.trim().toLowerCase();
+    const q = $('q').value.trim();
     save('q', $('q').value);
-    const hits = rows.filter((r) => !q || Object.values(r).join(' ').toLowerCase().includes(q));
+    const hits = rows.filter((r) => matchesQuery(r, q));
+    // 검색어가 있으면 몇 개 중 몇 개인지와 지우기 버튼을 보여 준다
+    $('qresult').hidden = !q;
+    $('qcount').textContent = `${rows.length}개 중 ${hits.length}개`;
     // 찾을 때는 다 마신 원두도 한 목록에, 평소에는 마시는 원두 먼저 보이고 다 마신 원두는 아래에 접어 둔다
     const now = q ? hits : hits.filter((r) => !done(r)), past = q ? [] : hits.filter(done);
     list.innerHTML = hits.length ? now.map(item).join('')
@@ -453,6 +761,7 @@ async function showBeans() {
     }
   };
   $('q').addEventListener('input', draw);
+  $('qclear').addEventListener('click', () => { $('q').value = ''; draw(); $('q').focus(); });
   draw();
 }
 
@@ -480,14 +789,14 @@ function compactSources(text) {
   return out.join('\n');
 }
 
-async function showBean(name) {
+async function showBean(name, opts = {}) {
   setTab('beans');
   if (needSetup()) return;
   if (!state.tree) { view.innerHTML = loading(); return; }
   const path = `beans/${name}`;
   let text;
   const seq = screen;
-  try { text = await readFile(path); } catch (e) { if (seq === screen) view.innerHTML = `<a class="back" href="#/">← 원두</a>${empty('원두 파일을 못 읽었어요', esc(errText(e)))}`; return; }
+  try { text = await readFile(path); } catch (e) { if (seq === screen) { rendered.delete(path); view.innerHTML = `<a class="back" href="#/">← 원두</a>${empty('원두 파일을 못 읽었어요', esc(errText(e)))}`; } return; }
   if (seq !== screen) return;
   const bean = parseBeanText(text);
   const byId = new Map(bean.recipes.map((r) => [r.id, r]));
@@ -513,17 +822,19 @@ async function showBean(name) {
   const sale = saleStatus(text);
   const ageMsg = age ? `<p class="msg"><b>로스팅 후 ${age.days}일${age.guess ? ' (추정)' : ''}</b> · 로스팅일 ${esc(age.date)} · ${esc(age.range)}: ${esc(age.tip)}. ${aTag({ url: `#/doc/${encodeURIComponent(AGE_GUIDE)}` }, '경과일별 조정표')}</p>` : '';
   const saleMsg = sale ? `<p class="msg"><b>${esc(sale.status)}</b> · ${esc(sale.date)} 확인</p>` : '';
-  const bags = history.start < 0 ? '' : `<section class="bag-choice" aria-label="마시는 봉투">
+  // 재구매·정보 보완 요청 링크는 봉투 이력이 없는 원두에도 늘 보인다
+  const reorder = `<a href="#/add/${encodeURIComponent(name)}">이 원두 재구매·정보 보완 요청 →</a>`;
+  const bags = history.start < 0 ? `<section class="bag-choice" aria-label="재구매·정보 보완">${reorder}</section>` : `<section class="bag-choice" aria-label="마시는 봉투">
     ${history.errors.length ? `<p class="msg">봉투 이력을 읽지 못했어요. ${esc(history.errors.join(' '))}</p>` : `<label for="bagSelect">지금 마시는 봉투</label><select id="bagSelect">${history.bags.map((b) => `<option value="${esc(b.id)}"${b.id === history.bag.id ? ' selected' : ''}>${esc(b.id)} · 로스팅 ${esc(b.roast)}${b.weight !== '-' ? ` · ${esc(b.weight)}g` : ''}</option>`).join('')}</select><p class="filter-result">이 기기에서 고른 봉투의 로스팅일로 경과일을 계산해요.</p>`}
     <details><summary>봉투 이력 ${history.bags.length}개 보기</summary><div class="tw"><table><thead><tr>${['봉투', '구매일', '로스팅일', '중량(g)', '가격(원)', '구매처', '메모'].map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${history.bags.map((b) => `<tr>${['id', 'purchased', 'roast', 'weight', 'price', 'shop', 'note'].map((k) => `<td>${esc(b[k] || '-')}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>
-    <a href="#/add/${encodeURIComponent(name)}">이 원두 재구매·정보 보완 요청 →</a>
+    ${reorder}
   </section>`;
   const quick = bags + ageMsg + saleMsg + (bean.recipes.length ? `
     <div class="qhead"><h2>브루 카드</h2><span>눌러서 폰용 카드로 열어요</span></div>
     <div class="recipe-filters" role="group" aria-label="브루 카드 필터">
       <label>드리퍼<select id="recipeDripper"><option value="">전체 드리퍼</option>${families.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join('')}</select></label>
       <label id="recipeVariantBox" hidden>종류<select id="recipeVariant"></select></label>
-      <label>음료<select id="recipeType"><option value="">HOT · ICE 전체</option><option value="HOT">HOT</option><option value="ICE">ICE</option></select></label>
+      <label>음료<select id="recipeType"><option value="">ICE · HOT 전체</option><option value="HOT">HOT</option><option value="ICE">ICE</option></select></label>
     </div>
     <p class="filter-result" id="recipeCount" aria-live="polite"></p>
     ${groups.map((g) => `<section class="qgroup" data-family="${esc(g.family)}">
@@ -541,6 +852,10 @@ async function showBean(name) {
     </section>`).join('')}` : '');
   const bodyText = history.start < 0 ? text : text.split(/\r?\n/).filter((_, k) => k < history.start || k >= history.end).join('\n');
   view.innerHTML = `<a class="back" href="#/">← 원두</a><article class="doc">${mdSections(compactSources(withoutHeaderNote(bodyText)), 'beans', (h) => /^(\d+\.\s*)?(레시피|추출 기록)/.test(h), quick)}</article>`;
+  noteRendered(path, text);
+  // 원두 이름이 정해졌으니 탭 제목에 쓴다(다시 그리기만 하는 background면 건너뛴다)
+  const headline = /^#\s+(.+?)\s*#*\s*$/m.exec(text);
+  if (headline && !opts.background) document.title = `${clean(headline[1])} · 원두 노트`;
   if (history.start >= 0 && !history.errors.length) $('bagSelect').addEventListener('change', async (e) => {
     if (seq !== screen) return; // 다른 화면으로 옮겨 가는 중이면 이 원두를 다시 그리지 않는다
     save(`bag:${cfg().repo}:${name}`, e.target.value);
@@ -592,17 +907,18 @@ async function showBean(name) {
     btn.addEventListener('click', () => openCard(byId.get(id)));
     h.append(btn);
   }
-  scrollTo(0, 0);
+  scrollTo(0, restoreY());
 }
 
 async function showWish() {
   setTab('wish');
   if (needSetup()) return;
   if (!state.tree) { view.innerHTML = loading(); return; }
-  let rows = [];
+  let rows = [], wishText = '';
   const seq = screen;
-  try { rows = rowsOf(await readFile('beans/WISHLIST.md')); } catch (e) { if (seq === screen) view.innerHTML = empty('구매 후보를 못 읽었어요', esc(errText(e))); return; }
+  try { wishText = await readFile('beans/WISHLIST.md'); rows = rowsOf(wishText); } catch (e) { if (seq === screen) { rendered.delete('beans/WISHLIST.md'); view.innerHTML = empty('구매 후보를 못 읽었어요', esc(errText(e))); } return; }
   if (seq !== screen) return;
+  noteRendered('beans/WISHLIST.md', wishText);
   if (!rows.length) {
     view.innerHTML = empty('아직 저장한 후보가 없어요', 'Aside나 Claude Code에서 원두를 찾은 뒤 "1번 저장해"라고 하면 여기에 보여요.');
     return;
@@ -655,15 +971,23 @@ async function showDoc(path) {
   view.innerHTML = `<a class="back" href="#/docs">← 가이드</a>${empty('불러오는 중', '')}`;
   let text;
   const seq = screen;
-  try { text = await readFile(path); } catch (e) { if (seq === screen) view.innerHTML = `<a class="back" href="#/docs">← 가이드</a>${empty('문서를 못 읽었어요', esc(errText(e)))}`; return; }
+  try { text = await readFile(path); } catch (e) { if (seq === screen) { rendered.delete(path); view.innerHTML = `<a class="back" href="#/docs">← 가이드</a>${empty('문서를 못 읽었어요', esc(errText(e)))}`; } return; }
   if (seq !== screen) return;
   const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
   view.innerHTML = `<a class="back" href="#/docs">← 가이드</a><article class="doc">${mdSections(text, dir, () => false)}</article>`;
-  scrollTo(0, 0);
+  noteRendered(path, text);
+  scrollTo(0, restoreY());
 }
+
+const FORGET_LABEL = '이 기기에서 토큰 지우기';
+const FORGET_ARMED = '한 번 더 누르면 지워요';
+const FORGET_HINT = '토큰과 받아 둔 내용을 지우려면 4초 안에 한 번 더 눌러 주세요.';
+let forgetArmed = false;
+let forgetTimer;
 
 function showSettings() {
   setTab('');
+  if (forgetArmed) { clearTimeout(forgetTimer); forgetArmed = false; } // 다시 그리면 두 번 누르기는 처음부터
   const c = cfg();
   view.innerHTML = `
     <h2 style="font-size:19px;margin:4px 0 6px">GitHub 연결</h2>
@@ -683,41 +1007,70 @@ function showSettings() {
       <p class="help">기본값 그대로 두면 돼요.</p>
       <div class="row">
         <button class="btn" type="submit">저장하고 연결</button>
-        ${c.token ? '<button class="btn ghost" type="button" id="forget">이 기기에서 토큰 지우기</button>' : ''}
+        ${c.token ? `<button class="btn ghost" type="button" id="forget">${FORGET_LABEL}</button>` : ''}
       </div>
     </form>
-    <div id="fmsg"></div>
+    <div id="fmsg" role="status"></div>
     <p style="margin-top:24px"><a href="./">브루 카드 (최근 카드) 열기</a></p>`;
+  // 알림은 #fmsg(role=status)에 넣고, 오류는 role=alert로 바로 읽히게 한다. 화면을 떠났으면 쓰지 않는다.
+  const say = (html, kind) => {
+    const box = $('fmsg');
+    if (box) box.innerHTML = kind === 'error' ? `<p class="msg" role="alert">${html}</p>` : `<p class="msg${kind === 'ok' ? ' ok' : ''}">${html}</p>`;
+  };
   $('f').addEventListener('submit', async (e) => {
     e.preventDefault();
     const token = $('tok').value.trim() || c.token;
     const repo = $('repo').value.trim() || DEFAULT_REPO;
-    if (!token) { $('fmsg').innerHTML = '<p class="msg">토큰을 붙여 넣어 주세요.</p>'; return; }
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { $('fmsg').innerHTML = '<p class="msg">저장소는 <code>소유자/이름</code> 형식이에요.</p>'; return; }
+    if (!token) { say('토큰을 붙여 넣어 주세요.', 'error'); return; }
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { say('저장소는 <code>소유자/이름</code> 형식이에요.', 'error'); return; }
     const prev = load('cfg', {});
+    const oldRepo = cfg().repo; // 저장된 값에 repo가 없으면 기본 저장소다
     if (!save('cfg', { ...prev, token, repo })) {
-      $('fmsg').innerHTML = '<p class="msg">이 기기에 설정을 저장하지 못했어요. 저장 공간이나 사생활 보호 모드를 확인해 주세요.</p>';
+      say('이 기기에 설정을 저장하지 못했어요. 저장 공간이나 사생활 보호 모드를 확인해 주세요.', 'error');
       return;
     }
-    $('fmsg').innerHTML = '<p class="msg">연결하는 중…</p>';
+    bumpCfg(); // 이 저장 이전에 시작한 동기화·받기 결과는 모두 옛 것이다
+    const gen = cfgGen;
+    say('연결하는 중…');
     try {
-      if (prev.repo && prev.repo !== repo) { drop('tree'); state.tree = null; }
       await fetchTree();
-      $('fmsg').innerHTML = '<p class="msg ok">연결됐어요.</p>';
+      if (gen !== cfgGen) return; // 그 사이 토큰을 지우거나 다시 저장했다
+      // 옛 저장소의 목록은 새 저장소에 연결된 것이 확인된 뒤에 버린다(연결에 실패하면 옛 목록과 설정을 그대로 둔다).
+      if (oldRepo !== repo) { drop('tree'); dropCopies({ blobs: false }); dropDrafts(oldRepo); state.tree = null; }
+      say('연결됐어요.', 'ok');
       await sync({ force: true });
+      if (gen !== cfgGen) return;
       location.hash = '#/';
     } catch (err) {
+      if (gen !== cfgGen) return; // 더 새 설정이 있으면 옛 설정으로 되돌리지 않는다
       save('cfg', prev);
-      $('fmsg').innerHTML = `<p class="msg">${esc(err instanceof HttpError ? err.message : '인터넷에 연결되지 않았어요.')}</p>`;
+      bumpCfg();
+      say(esc(plainError(err)), 'error');
     }
   });
+  // 되돌릴 수 없어서 두 번 눌러야 지운다(confirm() 대신 버튼 글자를 바꾸고 4초 뒤 원래대로).
   $('forget')?.addEventListener('click', () => {
-    prefetchRun++; state.caching = false;
+    const btn = $('forget');
+    if (!forgetArmed) {
+      forgetArmed = true;
+      btn.textContent = FORGET_ARMED;
+      say(FORGET_HINT);
+      forgetTimer = setTimeout(() => {
+        forgetArmed = false;
+        btn.textContent = FORGET_LABEL;
+        const box = $('fmsg');
+        if (box && box.innerHTML === `<p class="msg">${FORGET_HINT}</p>`) box.innerHTML = '';
+      }, 4000);
+      return;
+    }
+    clearTimeout(forgetTimer); forgetArmed = false;
+    bumpCfg(); // 진행 중인 동기화·받기 응답이 지운 뒤에 도착해도 저장하지 않는다
     drop('cfg'); drop('tree'); drop('q');
-    for (const k of cacheKeys()) { try { localStorage.removeItem(k); } catch { /* 없음 */ } }
-    state.tree = null; state.error = null; setStatus();
+    dropDrafts(); // 보내지 않은 요청 글도 이 기기에서 지운다
+    dropCopies();
+    state.tree = null; state.error = null; state.errorKind = null; state.restore = null; setStatus();
     showSettings();
-    $('fmsg').innerHTML = '<p class="msg ok">토큰과 받아 둔 내용을 지웠어요.</p>';
+    say('토큰과 받아 둔 내용을 지웠어요.', 'ok');
   });
 }
 
@@ -728,11 +1081,23 @@ function showSettings() {
 // 사진은 긴 변 PHOTO_MAX로 줄인 JPEG(캔버스로 다시 그려 위치 정보는 남지 않는다)를 base64로 이슈 댓글 여러 개에 나눠 붙이고,
 // 스킬이 읽은 뒤 그 댓글을 지운다(scripts/bean-requests.mjs photos·purge, 형식은 같은 파일의 photosOf).
 const REQUEST_LABEL = '원두 요청';
-const PHOTO_MAX = 1400, PHOTO_CHUNK = 60000, PHOTO_LIMIT = 4;
+// 사진이 있는 요청은 사진을 모두 올릴 때까지 제목 앞에 이 표식을 붙여 두고(공백 하나 포함), 다 올리면 뗀다.
+// scripts/bean-requests.mjs list는 표식이 붙은 요청을 건너뛴다(올리다 만 요청을 처리하지 않게).
+const UPLOADING = '[업로드 중] ';
+const PHOTO_MAX = 1400, PHOTO_CHUNK = 60000, PHOTO_LIMIT = 4, PHOTO_RETRIES = 2;
 const SS_LINK = /^https?:\/\/(?:m\.)?smartstore\.naver\.com\/([^/?#\s]+)\/products\/(\d+)/;
+// 결제·광고 추적값(NaPm, utm_*, fbclid, gclid)만 뗀다. 스마트스토어 상품은 상품 주소만 남긴다. scripts/bean-requests.mjs cleanLink와 같은 결과(tests/viewer-add.test.mjs의 표).
 const cleanLink = (u) => {
-  const m = SS_LINK.exec(u);
-  return m ? `https://smartstore.naver.com/${m[1]}/products/${m[2]}` : u.replace(/[?&](NaPm|utm_[a-z]+)=[^&#]*/g, '').replace(/[)\],.;]+$/, '');
+  const s = u.replace(/[)\],.;]+$/, '');
+  const m = SS_LINK.exec(s);
+  if (m) return `https://smartstore.naver.com/${m[1]}/products/${m[2]}`;
+  try {
+    const x = new URL(s);
+    for (const k of [...x.searchParams.keys()]) if (/^(utm_|NaPm$|fbclid$|gclid$)/.test(k)) x.searchParams.delete(k);
+    return x.toString();
+  } catch {
+    return s;
+  }
 };
 const linkKey = (u) => { const m = SS_LINK.exec(u); return m ? `ss:${m[1]}/${m[2]}` : cleanLink(u); };
 const linksIn = (text) => [...new Set((text.match(/https?:\/\/[^\s<>"']+/g) || []).map(cleanLink))];
@@ -779,14 +1144,14 @@ async function showRequests(panel, repo) {
   try {
     const issues = await gh(`/repos/${repo}/issues?labels=${encodeURIComponent(REQUEST_LABEL)}&state=all&sort=created&direction=desc&per_page=10`);
     if (!current()) return;
-    const rows = [];
-    for (const issue of issues.filter((i) => !i.pull_request)) {
+    // 이슈마다 PR 확인을 동시에 한다(라벨이 없어도 bean-pr.sh가 PR 댓글을 남길 수 있어 건너뛰지 않는다).
+    const rows = await Promise.all(issues.filter((i) => !i.pull_request).map(async (issue) => {
       let pr = null, unknown = false;
       try { pr = await requestPR(issue, repo); } catch { unknown = true; }
-      if (!current()) return;
       const status = requestStatusOf(issue, pr);
-      rows.push(`<li><span class="badge${status === '반영 완료' ? ' ok' : ''}">${esc(status)}</span> ${aTag({ url: issue.html_url, ext: true }, `#${issue.number} ${esc(issue.title)}`)}${pr ? ` · ${aTag({ url: pr.html_url, ext: true }, 'PR 보기')}` : ''}${unknown ? '<span class="request-note">PR 상태를 확인하지 못했어요. 연결과 토큰의 Pull requests 읽기 권한을 확인해 주세요.</span>' : ''}</li>`);
-    }
+      return `<li><span class="badge${status === '반영 완료' ? ' ok' : ''}">${esc(status)}</span> ${aTag({ url: issue.html_url, ext: true }, `#${issue.number} ${esc(issue.title)}`)}${pr ? ` · ${aTag({ url: pr.html_url, ext: true }, 'PR 보기')}` : ''}${unknown ? '<span class="request-note">PR 상태를 확인하지 못했어요. 연결과 토큰의 Pull requests 읽기 권한을 확인해 주세요.</span>' : ''}</li>`;
+    }));
+    if (!current()) return;
     panel.innerHTML = rows.length ? `<ul class="request-list">${rows.join('')}</ul>` : '<p>아직 보낸 요청이 없어요.</p>';
   } catch (e) {
     if (current()) panel.textContent = e instanceof HttpError && [401, 403, 404].includes(e.status)
@@ -827,30 +1192,75 @@ async function photoData(file) {
   }
 }
 
+// 사진 조각 댓글의 머리 표식. 올리다 실패했을 때 이슈 댓글에서 이 표식으로 올리다 만 조각을 찾아 지운다.
+const PHOTO_MARK = '<!-- bean-photo';
+
 // 댓글 하나에 65,536자까지라 PHOTO_CHUNK자씩 나눈다.
 const photoComments = (name, data) => {
   const n = Math.ceil(data.length / PHOTO_CHUNK);
-  return Array.from({ length: n }, (_, k) => `<!-- bean-photo name=${name} part=${k + 1}/${n} -->\n<details><summary>사진 ${name} (${k + 1}/${n}) · 읽은 뒤 지워져요</summary>\n\n\`\`\`\n${data.slice(k * PHOTO_CHUNK, (k + 1) * PHOTO_CHUNK)}\n\`\`\`\n</details>`);
+  return Array.from({ length: n }, (_, k) => `${PHOTO_MARK} name=${name} part=${k + 1}/${n} -->\n<details><summary>사진 ${name} (${k + 1}/${n}) · 읽은 뒤 지워져요</summary>\n\n\`\`\`\n${data.slice(k * PHOTO_CHUNK, (k + 1) * PHOTO_CHUNK)}\n\`\`\`\n</details>`);
 };
+
+// 오류 종류(C-4). gh()가 던진 오류의 kind('auth'|'rate'|'perm'|'server'|'client')를 읽는다. HTTP 오류가 아니면 빈 문자열.
+// kind가 없는 옛 오류 객체도 상태 코드로 같은 분류를 한다.
+const sendKindOf = (e) => {
+  if (typeof e?.kind === 'string') return e.kind;
+  const s = e?.status;
+  if (typeof s !== 'number') return '';
+  return e.rateLimited || s === 429 ? 'rate' : s === 401 ? 'auth' : s === 403 || s === 404 ? 'perm' : s >= 500 ? 'server' : 'client';
+};
+const SEND_RATE = '요청이 많아 GitHub이 잠시 막았어요. 잠시 뒤 다시 보내 주세요.';
+const SEND_AUTH = '토큰이 만료되었거나 맞지 않아요. ⚙ 설정에서 새 토큰을 넣어 주세요.';
+const SEND_READONLY = '토큰이 읽기 전용이라 사진을 보낼 수 없어요. ⚙ 설정의 안내대로 토큰에 <b>Issues: Read and write</b> 권한을 더 주세요.';
+// 보내기·업로드 오류 문구(HTML). 한도·토큰 문제만 따로 말하고, 읽기 전용 문구는 사진을 보낼 때만. 그 밖은 null(일반 오류).
+function sendErrorHtml(err, photos) {
+  const k = sendKindOf(err);
+  if (k === 'rate') return SEND_RATE;
+  if (k === 'auth') return SEND_AUTH;
+  if (k === 'perm' && photos) return SEND_READONLY;
+  return null;
+}
+
+// 일시적인 실패(네트워크·5xx)는 두 번까지 다시 해 본다. 토큰·권한·한도 문제는 다시 해도 소용없다.
+const sendWait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function sendRetry(fn) {
+  for (let n = 0; ; n++) {
+    try { return await fn(); } catch (e) {
+      if (n >= PHOTO_RETRIES || ['auth', 'perm', 'rate'].includes(sendKindOf(e))) throw e;
+      await sendWait(800 * (n + 1));
+    }
+  }
+}
+
+// 사진을 올리는 동안 화면이 꺼지지 않게 한다. 지원하지 않거나 거절돼도 올리기는 계속한다.
+async function keepScreenAwake() {
+  try { return (await navigator.wakeLock?.request('screen')) || null; } catch { return null; }
+}
+
+// 요청에 넣을 봉투 ID: 이 기기에서 고른 봉투가 있으면 그것, 없으면 그 원두 파일의 공용 현재 봉투. 파일을 못 읽으면 빈 값.
+async function bagIdFor(repo, bean) {
+  const saved = load(`bag:${repo}:${bean}`, '');
+  if (saved) return saved;
+  try { return bagHistory(await readFile(`beans/${bean}`)).current || ''; } catch { return ''; }
+}
 
 // 중복 확인: 이미 저장된 원두의 상품 링크(받아 둔 원두 파일만 본다)와 아직 열린 요청의 링크(토큰에 Issues 읽기 권한이 있을 때만).
 async function dupsOf(links, bean) {
   const want = new Map(links.map((u) => [linkKey(u), u]));
   const out = [];
-  for (const f of state.tree?.files || []) {
+  const files = (state.tree?.files || []).filter((f) => f.path.startsWith('beans/') && !NON_BEAN.has(f.path.slice(6)) && f.path.slice(6) !== bean);
+  // 열린 요청 조회와 원두 파일 읽기를 동시에 시작한다(결과 순서는 그대로: 저장된 원두 → 보낸 요청).
+  const requests = !localBase && cfg().token
+    ? Promise.resolve().then(() => gh(`/repos/${cfg().repo}/issues?labels=${encodeURIComponent(REQUEST_LABEL)}&state=open&per_page=100`)).catch(() => null) // Issues 읽기 권한이 없으면 건너뛴다
+    : Promise.resolve(null);
+  const texts = await Promise.all(files.map((f) => Promise.resolve().then(() => readFile(f.path)).catch(() => null)));
+  files.forEach((f, k) => {
+    if (texts[k] == null) return;
     const name = f.path.slice(6);
-    if (!f.path.startsWith('beans/') || NON_BEAN.has(name) || name === bean) continue;
-    let text;
-    try { text = await readFile(f.path); } catch { continue; }
-    const row = text.split(/\r?\n/).map(splitRow).find((c) => c && c[0] === '상품 링크');
+    const row = texts[k].split(/\r?\n/).map(splitRow).find((c) => c && c[0] === '상품 링크');
     for (const u of row ? linksIn(row[1]) : []) if (want.has(linkKey(u))) out.push(`이미 저장된 원두예요: <a href="#/bean/${encodeURIComponent(name)}">${esc(name.replace(/\.md$/, ''))}</a>`);
-  }
-  if (!localBase && cfg().token) {
-    try {
-      const open = await gh(`/repos/${cfg().repo}/issues?labels=${encodeURIComponent(REQUEST_LABEL)}&state=open&per_page=100`);
-      for (const i of open) if (linksIn(i.body || '').some((u) => want.has(linkKey(u)))) out.push(`이미 보낸 요청에 있어요: ${aTag({ url: i.html_url, ext: true }, `#${i.number}`)}`);
-    } catch { /* Issues 읽기 권한이 없으면 건너뛴다 */ }
-  }
+  });
+  for (const i of (await requests) || []) if (linksIn(i.body || '').some((u) => want.has(linkKey(u)))) out.push(`이미 보낸 요청에 있어요: ${aTag({ url: i.html_url, ext: true }, `#${i.number}`)}`);
   return out;
 }
 
@@ -900,21 +1310,50 @@ function showAdd(target = '') {
   refresh.addEventListener('click', refreshRequests);
   refreshRequests();
   const msg = (html, ok) => { message.innerHTML = `<p class="msg${ok ? ' ok' : ''}">${html}</p>`; };
+  // 임시 저장: 입력하는 대로 이 기기에 남겨 두고(사진 제외), 화면을 다시 열면 되살린다. 보내기에 성공하면(그 사이 더 새로 저장한 게 없을 때만) 지운다.
+  // 저장소·브랜치마다 따로 저장한다(화면을 연 시점의 연결 기준. 보내는 중에 화면을 떠나도 같은 키를 쓴다).
+  const DRAFT_KEY = draftKeyOf();
+  const DRAFT_FIELDS = ['urls', 'roast', 'purchased', 'weight', 'price', 'shop', 'memo'];
+  const bagAction = $('bagAction');
+  const draft = load(DRAFT_KEY, null);
+  const mine = draft && typeof draft === 'object' && (draft.target || '') === target ? draft : null;
+  if (mine) for (const id of DRAFT_FIELDS) if (typeof mine[id] === 'string') $(id).value = mine[id];
+  // 어느 원두·어떤 작업(정보 보완·재구매)인지는 원두 목록(fillBeans)이 옵션을 채운 뒤에야 되살릴 수 있다. 목록이 오기 전에 저장해도
+  // 잃지 않게 쥐고 있다가(saveDraft가 이 값을 쓴다) 처음 채울 때 쓴다. 그 사이 사용자가 작업을 바꿨으면 바꾼 값이 이긴다.
+  let wanted = mine && typeof mine.bean === 'string' ? { bean: mine.bean, bagAction: mine.bagAction === 'add' ? 'add' : 'update' } : null;
+  bagAction.addEventListener('change', () => { if (wanted) wanted.bagAction = bagAction.value; });
+  const draftNow = () => {
+    const d = Object.fromEntries(DRAFT_FIELDS.map((id) => [id, $(id).value]));
+    if (!Object.values(d).some((v) => v.trim())) return null;
+    const b = wanted || { bean: selectBean.value, bagAction: bagAction.value };
+    return { target, bean: b.bean, bagAction: b.bagAction, ...d };
+  };
+  const saveDraft = () => { const d = draftNow(); if (d) save(DRAFT_KEY, d); else drop(DRAFT_KEY); };
+  const storedDraft = () => { try { return localStorage.getItem(KEY + DRAFT_KEY); } catch { return null; } }; // 저장된 글자 그대로(보낸 뒤 바뀌었는지 비교)
+
   // 기존 원두 목록. 목록 캐시 없이 열었다면 sync()가 목록을 받은 뒤 다시 불러 채운다(여러 번 불려도 옵션이 겹치지 않는다).
   let filled = false;
+  // 임시 저장한 원두를 되살리려는데 목록을 못 읽었다(restoreFailed). 그때는 새 원두로 보내도 되는지 한 번 물어본다.
+  let restoreFailed = false, restoreAcked = false;
   const fillBeans = async () => {
     if (!state.tree || !selectBean.isConnected) return;
     try {
       const rows = rowsOf(await readFile('beans/INDEX.md'));
-      const chosen = filled ? selectBean.value : target; // 주소로 받은 대상은 처음 채울 때만 고른다. 그 뒤에 사용자가 고른 "새 원두"(빈 값)는 그대로 둔다.
+      const files = rows.map((r) => fileOf(r['파일'] || ''));
+      // 처음 채울 때만: 임시 저장한 원두(목록에 있을 때)가 주소로 받은 대상보다 앞선다. 그 뒤에 사용자가 고른 "새 원두"(빈 값)는 그대로 둔다.
+      const first = !filled;
+      const keep = first && wanted && (wanted.bean === '' || files.includes(wanted.bean)) ? wanted : null;
+      const chosen = first ? (keep ? keep.bean : target) : selectBean.value;
       filled = true;
       for (const o of selectBean.querySelectorAll('option[data-row]')) o.remove();
-      selectBean.insertAdjacentHTML('beforeend', rows.map((r) => {
-        const f = fileOf(r['파일'] || '');
+      selectBean.insertAdjacentHTML('beforeend', rows.map((r, k) => {
+        const f = files[k];
         return f ? `<option data-row="1" value="${esc(f)}">${esc(plain(`${r['로스터리'] || ''} · ${r['원두'] || ''}`))}</option>` : '';
       }).join(''));
       selectBean.value = chosen;
-    } catch { /* 목록 없이 새 원두만 */ }
+      if (keep) bagAction.value = keep.bagAction; // 원두 다음에 작업(재구매면 새 봉투를 만든다)
+      if (first) wanted = null;
+    } catch { restoreFailed = true; /* 목록 없이 새 원두만 */ }
   };
   state.fillBeans = fillBeans;
   fillBeans();
@@ -922,6 +1361,8 @@ function showAdd(target = '') {
     for (const img of thumbs.querySelectorAll('img')) URL.revokeObjectURL(img.src);
     thumbs.innerHTML = '';
   };
+  form.addEventListener('input', saveDraft);
+  form.addEventListener('change', saveDraft);
   $('photos').addEventListener('change', () => {
     clearPreviews();
     $('thumbs').innerHTML = [...$('photos').files].slice(0, PHOTO_LIMIT).map((f) => `<img alt="" src="${URL.createObjectURL(f)}">`).join('');
@@ -932,16 +1373,23 @@ function showAdd(target = '') {
   $('af').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (busy) return;
+    // 임시 저장한 원두·작업(예: 재구매)을 아직 되살리지 못했다. 이때 보내면 폼의 기본값(새 원두·정보 보완)으로 요청이 만들어져
+    // 재구매가 새 원두 요청이 되고 임시 저장도 지워진다. 목록이 와서 되살릴 때까지(또는 못 읽었다고 알려 줄 때까지) 막는다.
+    if (wanted && wanted.bean) {
+      if (!restoreFailed) return msg('저장해 둔 원두를 불러오는 중이에요. 잠시 뒤 요청 보내기를 다시 눌러 주세요.');
+      if (!restoreAcked) { restoreAcked = true; return msg('저장해 둔 원두를 목록에서 불러오지 못했어요. 이대로 새 원두로 보내려면 요청 보내기를 한 번 더 눌러 주세요.'); }
+    }
     const links = linksIn($('urls').value);
     const files = [...$('photos').files];
     const req = { links, photos: files.length, roast: $('roast').value, bean: $('bean').value, memo: $('memo').value.trim(), bagAction: $('bagAction').value, purchased: $('purchased').value, weight: $('weight').value, price: $('price').value, shop: $('shop').value.trim() };
-    req.bagId = req.bean ? load(`bag:${repo}:${req.bean}`, '') : '';
     if (req.bagAction === 'add' && !req.bean) return msg('재구매할 기존 원두를 골라 주세요.');
     if (!links.length && !files.length && !(req.bean && (req.roast || req.memo || req.bagAction === 'add' || req.purchased || req.weight || req.price || req.shop))) return msg('상품 링크나 사진을 넣어 주세요.');
     if (files.length > PHOTO_LIMIT) return msg(`사진은 ${PHOTO_LIMIT}장까지 보낼 수 있어요.`);
     if (files.length && (localBase || !cfg().token)) return msg('사진은 이 화면에서 바로 보내야 해요. ⚙ 설정에서 토큰을 넣어 주세요.');
     busy = true;
     send.disabled = true;
+    const sentDraft = storedDraft(); // 지금 보내는 임시 저장. 사진을 올리는 사이 다른 화면에서 새로 쓴 글을 지우지 않게 기억해 둔다.
+    let awake = null;
     try {
       if (!confirmed && links.length) {
         msg('같은 원두가 이미 있는지 보는 중…');
@@ -951,43 +1399,65 @@ function showAdd(target = '') {
           return msg(`${dups.join('<br>')}<br>그래도 보내려면 <b>요청 보내기</b>를 한 번 더 눌러 주세요. 있는 원두에 붙이려면 위에서 그 원두를 고르세요.`);
         }
       }
+      // 기기에서 고른 봉투가 없으면 그 원두 파일의 현재 봉투 ID를 확정해 보낸다
+      req.bagId = req.bean && req.bagAction !== 'add' ? await bagIdFor(repo, req.bean) : '';
       const { title, body } = requestOf(req);
       let issue;
       try {
         msg('보내는 중…');
-        issue = await gh(`/repos/${repo}/issues`, { title, body, labels: [REQUEST_LABEL] });
+        if (files.length) awake = await keepScreenAwake();
+        // 사진이 있으면 제목에 표식을 붙여 만들고, 사진을 모두 올린 뒤 뗀다(올리다 만 요청이 처리 대상이 되지 않게)
+        issue = await gh(`/repos/${repo}/issues`, { title: files.length ? UPLOADING + title : title, body, labels: [REQUEST_LABEL] });
       } catch (err) {
-        if (!(err instanceof HttpError && [401, 403, 404, 422].includes(err.status))) return msg(esc(errText(err)));
-        if (files.length) return msg('토큰이 읽기 전용이라 사진을 보낼 수 없어요. ⚙ 설정의 안내대로 토큰에 <b>Issues: Read and write</b> 권한을 더 주세요.');
+        const k = sendKindOf(err);
+        const why = sendErrorHtml(err, files.length);
+        if (files.length || k === 'rate') return msg(why || esc(errText(err)));
+        if (!(k === 'auth' || k === 'perm' || (k === 'client' && err.status === 422))) return msg(esc(errText(err)));
         const form = `https://github.com/${repo}/issues/new?` + new URLSearchParams({ template: 'bean-request.yml', title, urls: links.join('\n'), roast: req.roast, bean: req.bean, memo: req.memo, kind: req.bagAction === 'add' ? '재구매' : '정보 보완', bagid: req.bagId, purchased: req.purchased, weight: req.weight, price: req.price, shop: req.shop });
-        return msg(`토큰이 읽기 전용이라 여기서 바로 보낼 수 없어요. GitHub 화면에서 <b>Create</b>를 눌러 주세요.<br><a class="btn" href="${esc(form)}" target="_blank" rel="noopener noreferrer">GitHub에서 요청 보내기</a>`);
+        return msg(`${k === 'auth' ? `${SEND_AUTH} 링크만 보내는 거라면 GitHub 화면에서 바로 보낼 수 있어요.` : '토큰이 읽기 전용이라 여기서 바로 보낼 수 없어요.'} GitHub 화면에서 <b>Create</b>를 눌러 주세요.<br><a class="btn" href="${esc(form)}" target="_blank" rel="noopener noreferrer">GitHub에서 요청 보내기</a>`);
       }
       const commentIds = [];
-      for (let k = 0; k < files.length; k++) {
-        msg(`사진 ${k + 1}/${files.length} 올리는 중…`);
-        try {
+      try {
+        for (let k = 0; k < files.length; k++) {
+          msg(`사진 ${k + 1}/${files.length} 줄이는 중…`);
           const parts = photoComments(`photo-${k + 1}.jpg`, await photoData(files[k]));
-          for (const c of parts) {
-            const comment = await gh(`/repos/${repo}/issues/${issue.number}/comments`, { body: c });
+          for (let i = 0; i < parts.length; i++) {
+            msg(`사진 ${k + 1}/${files.length} · 조각 ${i + 1}/${parts.length} 올리는 중…`);
+            const comment = await sendRetry(() => gh(`/repos/${repo}/issues/${issue.number}/comments`, { body: parts[i] }));
             commentIds.push(comment.id);
           }
-        } catch (err) {
-          let cleanupFailed = false;
-          for (const id of commentIds) {
-            try { await gh(`/repos/${repo}/issues/comments/${id}`, undefined, 'DELETE'); } catch { cleanupFailed = true; }
-          }
-          try { await gh(`/repos/${repo}/issues/${issue.number}`, { state: 'closed', state_reason: 'not_planned' }, 'PATCH'); } catch { cleanupFailed = true; }
-          return msg(cleanupFailed
-            ? `#${issue.number}에 사진 일부가 남았어요. Claude Code에서 '원두 요청 사진 정리해줘'라고 하면 지워요.`
-            : `사진을 올리지 못해 요청 #${issue.number}을 닫았어요. 다시 보내 주세요.`);
         }
+        if (files.length) await sendRetry(() => gh(`/repos/${repo}/issues/${issue.number}`, { title }, 'PATCH')); // 표식 떼기
+      } catch (err) {
+        // 올리다 만 사진 조각을 지운다. 서버에는 저장됐는데 응답만 사라져 다시 보낸 조각은 commentIds에 없으므로,
+        // 이슈의 댓글을 직접 읽어 사진 표식이 붙은 것을 모두 지운다. 목록을 못 읽으면 아는 것만 지우고 안내를 보인다.
+        let cleanupFailed = false;
+        const ids = new Set(commentIds);
+        try {
+          for (let page = 1; ; page++) {
+            const comments = await gh(`/repos/${repo}/issues/${issue.number}/comments?per_page=100&page=${page}`);
+            if (!Array.isArray(comments)) throw new ResponseError('comments');
+            for (const c of comments) if (typeof c?.body === 'string' && c.body.includes(PHOTO_MARK)) ids.add(c.id);
+            if (comments.length < 100) break;
+          }
+        } catch { cleanupFailed = true; }
+        for (const id of ids) {
+          try { await gh(`/repos/${repo}/issues/comments/${id}`, undefined, 'DELETE'); } catch { cleanupFailed = true; }
+        }
+        try { await gh(`/repos/${repo}/issues/${issue.number}`, { state: 'closed', state_reason: 'not_planned' }, 'PATCH'); } catch { cleanupFailed = true; }
+        const why = sendErrorHtml(err, true);
+        return msg((why ? `${why}<br>` : '') + (cleanupFailed
+          ? `#${issue.number}에 사진 일부가 남았어요. Claude Code에서 '원두 요청 사진 정리해줘'라고 하면 지워요.`
+          : `사진을 올리지 못해 요청 #${issue.number}을 닫았어요. 다시 보내 주세요.`));
       }
       form.reset();
       clearPreviews();
+      if (storedDraft() === sentDraft) drop(DRAFT_KEY); // 그 사이 더 새로 저장된 글이 있으면 남긴다
       confirmed = false;
       msg(`요청을 보냈어요. ${aTag({ url: issue.html_url, ext: true }, `#${issue.number} 보기`)}<br>Claude Code에서 "원두 요청 처리해줘"라고 하면 돼요.`, true);
       if (panel.isConnected) refreshRequests();
     } finally {
+      try { await awake?.release(); } catch { /* 이미 풀렸다 */ }
       busy = false;
       send.disabled = false;
     }
@@ -995,22 +1465,47 @@ function showAdd(target = '') {
   for (const id of ['urls', 'bean']) $(id).addEventListener('input', () => { confirmed = false; });
 }
 
-function route() {
-  screen++;
+// 화면 이름(탭 제목). 원두 상세는 showBean이 원두 이름으로 다시 정한다.
+const TITLE_SUFFIX = ' · 원두 노트';
+const screenTitle = (kind, arg) => (kind === 'bean' && arg ? '원두 상세' : kind === 'wish' ? '구매 후보' : kind === 'docs' ? '가이드'
+  : kind === 'doc' && arg ? (DOC_NAMES[arg] || '가이드') : kind === 'settings' ? '설정' : kind === 'add' ? '원두 추가' : '원두 목록') + TITLE_SUFFIX;
+
+// 화면을 바꾼 뒤 제목(문서의 h1, 설정·추가 화면의 맨 위 h2. 없으면 화면 영역)으로 포커스를 옮겨, 낭독·키보드 사용자가 바뀐 것을 알게 한다.
+// 목록 화면의 h2("다 마신 원두")는 목록 아래에 있어 제목으로 쓰지 않는다.
+function focusView() {
+  try {
+    const target = view.querySelector(':scope > h2, .doc h1') || view;
+    target.setAttribute('tabindex', '-1');
+    target.focus({ preventScroll: true });
+  } catch { /* 포커스는 편의일 뿐이다 */ }
+}
+
+// route({ background: true })는 같은 화면을 조용히 다시 그린다(동기화가 목록·파일 변화를 반영할 때). 제목·포커스는 건드리지 않는다.
+function route(opts) {
+  const background = opts?.background === true;
+  const seq = ++screen;
+  if (!background) { rendered.clear(); setStatus(); } // 다른 화면으로 옮겼다: 이전 화면이 그린 사본 기록과 그 표시는 버린다
   const h = location.hash.replace(/^#\/?/, '');
   const [kind, ...rest] = h.split('/');
   let arg;
   try { arg = decodeURIComponent(rest.join('/')); } catch { arg = ''; } // 잘못된 주소는 목록으로 돌아간다
-  if (kind === 'bean' && arg) return showBean(arg);
-  if (kind === 'wish') return showWish();
-  if (kind === 'docs') return showDocs();
-  if (kind === 'doc' && arg) return showDoc(arg);
-  if (kind === 'settings') return showSettings();
-  if (kind === 'add') return showAdd(arg);
-  return showBeans();
+  if (!background) document.title = screenTitle(kind, arg);
+  let shown;
+  if (kind === 'bean' && arg) shown = showBean(arg, { background });
+  else if (kind === 'wish') shown = showWish();
+  else if (kind === 'docs') shown = showDocs();
+  else if (kind === 'doc' && arg) shown = showDoc(arg);
+  else if (kind === 'settings') shown = showSettings();
+  else if (kind === 'add') shown = showAdd(arg);
+  else shown = showBeans();
+  // 화면이 그려진 뒤(그 사이 다른 화면으로 옮겼다면 하지 않는다) 포커스를 옮긴다. 반환값은 그대로 돌려준다.
+  if (!background) Promise.resolve(shown).then(() => { if (seq === screen) focusView(); }, () => {});
+  return shown;
 }
 
 window.addEventListener('hashchange', route);
+window.addEventListener('hashchange', () => { state.restore = null; }); // 다른 화면으로 옮기면 남은 스크롤 복원 값은 버린다
+window.addEventListener('online', () => sync({ force: true })); // 연결이 돌아오면 바로 다시 받고, 못 읽어 오류로 남은 화면도 복구한다
 $('bSync').addEventListener('click', () => sync({ force: true }));
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
 setStatus();

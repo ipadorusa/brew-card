@@ -1,6 +1,6 @@
 // 브루 카드: 주소 # 뒤의 레시피(FORMAT.md v1)를 풀어 폰용 카드로 보여준다. index.html이 읽는다.
 
-import { isNum as num, cardOf, scaleCard, zp6Of } from './brew-core.js';
+import { isNum as num, cardOf, scaleCard, zp6Of, dripperLabel } from './brew-core.js';
 import { registerSW } from './pwa.js';
 
 const $ = (id) => document.getElementById(id);
@@ -74,10 +74,12 @@ const join = (a, sep) => a.filter(Boolean).join(sep);
 
 // ---------- 최근 카드 ----------
 function loadRecent() { try { const a = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
-function saveRecent(h, o) {
+// 최근 카드 행에 쓰는 d는 화면에 보이는 이름이다(SOLO SPIN은 QR의 d가 SOLO이므로 카드에서 가려 저장한다). 옛 저장분은 카드를 다시 열 때 고쳐진다.
+function saveRecent(h, c) {
+  const o = c.o;
   try {
     const list = loadRecent().filter((x) => x && x.h !== h);
-    list.unshift({ h, b: str(o.b), r: str(o.r), d: str(o.d), t: str(o.t), ts: Date.now() });
+    list.unshift({ h, b: str(o.b), r: str(o.r), d: dripperLabel(c), t: str(o.t), ts: Date.now() });
     localStorage.setItem(KEY, JSON.stringify(list.slice(0, MAX_RECENT)));
   } catch (e) { /* 저장 불가(사생활 보호 모드 등) */ }
 }
@@ -104,7 +106,7 @@ async function route() {
   try { c = cardOf(await decodePayload(h.slice(dot + 1))); }
   catch (e) { if (token === routeToken) showErr('카드를 읽지 못했어요. 주소가 잘렸을 수 있어요. QR을 다시 스캔해 주세요.'); return; }
   if (token !== routeToken) return;
-  try { saveRecent(h, c.o); openCard(c, h); }
+  try { saveRecent(h, c); openCard(c, h); }
   catch (e) { showErr('카드를 열지 못했어요. 카드 내용이 잘못됐을 수 있어요. QR을 다시 스캔해 주세요.'); } // 형식이 틀린 값 때문에 화면이 비어 버리지 않게
 }
 function showErr(msg) { card = null; $('errMsg').textContent = msg; document.title = '브루 카드'; show('err'); }
@@ -124,12 +126,32 @@ function renderHome() {
   show('home');
 }
 
+// "← 원두 노트" 링크: 원두 노트(library.js)가 카드로 넘기기 직전 sessionStorage 'fromLib'에 남긴 그 화면의 주소를 읽는다.
+// 같은 origin의 http(s) 주소이고 경로가 /library.html로 끝날 때만 링크로 보인다. 값은 지우지 않아(최근 카드로 옮겨도 같은 링크) history.back()은 쓰지 않는다.
+// 읽기 실패·값 없음·검증 실패는 모두 링크 숨김이고, 어떤 경우에도 카드 열기를 막지 않는다.
+function libBackHref() {
+  try {
+    const v = sessionStorage.getItem('fromLib');
+    if (!v) return '';
+    const u = new URL(v, location.href);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.origin === location.origin && /\/library\.html$/.test(u.pathname) ? u.href : '';
+  } catch (e) { return ''; }
+}
+function showLibBack() {
+  try {
+    const a = $('libBack'), href = libBackHref();
+    if (href) a.href = href;
+    a.hidden = !href;
+  } catch (e) { /* 링크 없이도 카드는 쓸 수 있다 */ }
+}
+
 function openCard(c, hash) {
   card = c; cardHash = hash; cur = -1; dose = savedDose(hash, c.o.g);
-  const o = c.o;
-  document.title = join([o.b, join([o.d, o.t], ' ')], ' · ') || '브루 카드';
+  const o = c.o, d = dripperLabel(c);
+  document.title = join([o.b, join([d, o.t], ' ')], ' · ') || '브루 카드';
   $('hTitle').textContent = join([o.b, o.r], ' · ');
-  $('hSub').textContent = join([o.d, o.t], ' · ') + (o.id ? `  (레시피 ${o.id})` : '');
+  $('hSub').textContent = join([d, o.t], ' · ') + (o.id ? `  (레시피 ${o.id})` : '');
+  showLibBack();
   $('tt').textContent = o.tt ? '총 시간 ' + o.tt : '';
   $('tt').hidden = !o.tt;
   $('adj').textContent = o.a ? '첫 잔 후 조정: ' + o.a : '';
@@ -178,9 +200,12 @@ function draw() {
   const doseEl = el('div', 'dose' + (changed ? ' chg' : ''), num(o.g) ? o.g + 'g' : '—'); doseEl.append(el('small', null, '원두'));
   const gp = el('p', 'grind');
   const gt = (o.c != null && grindText(o.c, o.z)) || '분쇄 정보 없음', cut = gt.indexOf(' (');
-  if (cut > 0) gp.append(el('span', null, gt.slice(0, cut)), ' ', el('span', null, gt.slice(cut + 1))); else gp.textContent = gt;
-  spec.append(doseEl, gp,
-    el('p', null, join([num(o.T) ? o.T + '℃' : '', o.ra ? '비율 ' + o.ra : ''], ' · ')));
+  if (cut > 0) gp.append(el('span', null, gt.slice(0, cut)), ' ', el('span', 'zp', gt.slice(cut + 1))); else gp.textContent = gt;
+  // 온도는 따로 감싸 크고 굵게 보이게 한다(index.html .spec .temp b). 비율 표기는 보통 크기.
+  const tp = el('p', 'temp');
+  if (num(o.T)) tp.append(el('b', null, o.T + '℃'));
+  if (o.ra) tp.append((num(o.T) ? ' · ' : '') + '비율 ' + o.ra);
+  spec.append(doseEl, gp, tp);
   const row = el('div', 'row'), wt = waterText(o);
   if (wt) { const s = el('span'); s.append(el('b', null, wt)); row.append(s); }
   if (o.f) row.append(el('span', null, '필터 ' + o.f));
