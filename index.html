@@ -80,6 +80,16 @@ a.back{display:inline-flex;align-items:center;gap:6px;min-height:44px;font-weigh
 .badge.ice{background:var(--cbg);color:var(--cfg)}
 .badge.hot{background:var(--hi);color:var(--acc)}
 .rid{font-size:13px;font-weight:400;color:var(--mut)}
+#hTitle:focus{outline:none}
+.sibs{margin:22px 0 0;border-top:1px solid var(--line);padding-top:14px}
+.sibs h2{font-size:18px;margin:0 0 8px}
+.sib-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:0 0 10px}
+.sib-lbl{flex:0 0 100%;font-size:14px;font-weight:700;color:var(--mut)}
+.sib-row a{display:inline-flex;align-items:center;min-height:44px;padding:6px 14px;border:2px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);font-size:16px;font-weight:700;text-decoration:none;touch-action:manipulation}
+.sibs summary{display:flex;align-items:center;gap:8px;min-height:44px;font-weight:700;cursor:pointer;list-style:none}
+.sibs summary::-webkit-details-marker{display:none}
+.sibs summary::before{content:"▸";color:var(--mut);transition:transform .15s}
+.sibs details[open]>summary::before{transform:rotate(90deg)}
 @media (max-width:360px){.dose{font-size:38px}.step .g{font-size:28px}.step .act{font-size:17px}}
 </style>
 </head>
@@ -124,6 +134,7 @@ a.back{display:inline-flex;align-items:center;gap:6px;min-height:44px;font-weigh
     <ol class="steps" id="steps" aria-label="추출 단계"></ol>
     <p class="tt" id="tt"></p>
     <p class="adj" id="adj"></p>
+    <section class="sibs" id="sibs" hidden></section>
     <div class="tools">
       <button type="button" class="tbtn" id="bWake" aria-pressed="false" hidden>화면 켜두기</button>
       <a href="#" class="home">최근 카드 보기</a>

@@ -50,33 +50,31 @@ nav.tabs a[aria-current=page]{color:var(--fg);border-bottom-color:var(--acc)}
 .empty{text-align:center;color:var(--mut);padding:40px 8px}
 .empty b{display:block;color:var(--fg);font-size:19px;margin:8px 0 4px}
 .back{display:inline-flex;align-items:center;margin:0 0 8px;text-decoration:none;font-weight:700;min-height:44px}
-.qcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;margin:0 0 16px}
-.qcard{display:grid;grid-template-columns:auto 1fr;gap:0 10px;align-items:center;text-align:left;font:inherit;color:var(--fg);background:var(--card);border:2px solid var(--line);border-radius:14px;padding:10px 12px;min-height:64px;cursor:pointer;touch-action:manipulation}
-.qcard:active{border-color:var(--acc)}
-.recipe-choice{min-width:0;border:1px solid var(--line);border-radius:14px;background:var(--card);overflow:hidden}
-.recipe-choice .qcard{width:100%;border:0;border-radius:0}
-.evidence-label{grid-column:2;font-size:12px;font-weight:600;color:var(--mut)}
-.qcard .vtag{grid-column:2;font-size:12px;font-weight:600;color:var(--mut)}
-.recipe-evidence{border-top:1px solid var(--line);padding:0 12px}
-.recipe-evidence summary{padding:10px 0;min-height:44px;font-size:13px;color:var(--acc);cursor:pointer}
-.recipe-evidence p,.recipe-evidence li{font-size:13px}
+.qmatrix{width:calc(100% + 8px);table-layout:fixed;border-collapse:collapse;margin:0 -4px 6px}
+.qmatrix th,.qmatrix td{padding:0 4px}
+.qmatrix thead th:first-child{width:92px}
+.qmatrix thead th{font-weight:400;padding-bottom:2px;text-align:center}
+.qmatrix tbody th{text-align:left;font-size:13px;font-weight:700;line-height:1.3;padding-top:20px;vertical-align:top}
+.qmatrix tbody td{padding-top:8px;padding-bottom:8px;vertical-align:top}
+.qmatrix tbody tr+tr{border-top:1px solid var(--line)}
+.qcell{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;min-height:44px;padding:8px 10px;text-align:left;font:inherit;color:var(--fg);background:var(--card);border:2px solid var(--line);border-radius:12px;cursor:pointer;touch-action:manipulation}
+.qcell+.qcell{margin-top:6px}
+.qcell:active{border-color:var(--acc)}
+.qline{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 6px;font-size:14px;line-height:1.3}
+.qline b{font-size:17px;font-weight:800;font-variant-numeric:tabular-nums}
+.qmeta{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px}
+.qsrc,.qcell .vtag{font-size:12px;font-weight:600;line-height:1.3;color:var(--mut)}
+.doc .qlegend{font-size:12px;line-height:1.4;color:var(--mut);margin:0 0 12px}
+.qnone{display:grid;place-items:center;min-height:44px;color:var(--mut)}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .bag-choice{margin:12px 0 16px;padding:12px;border:1px solid var(--line);border-radius:14px;background:var(--card)}
 .bag-choice label{display:block;font-size:14px;font-weight:700;margin-bottom:6px}
 .bag-choice select{width:100%;min-height:44px;background:var(--bg);color:var(--fg);border:1px solid var(--ibd);border-radius:10px;font:inherit;padding:8px}
 .bag-choice summary{min-height:44px;padding:10px 0;cursor:pointer;font-size:14px}
 .bag-choice>a{display:inline-flex;align-items:center;min-height:44px;font-size:14px}
-.qcard .g{grid-row:span 2;font-size:28px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
-.qcard .t{font-weight:700;font-size:15px}
-.qcard .s{color:var(--mut);font-size:13px}
 .qhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:4px 0 8px}
 .qhead h2{font-size:17px;margin:0}
 .qhead span{color:var(--mut);font-size:13px}
-.recipe-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
-.qgroup{margin:0 0 6px}
-.qgroup-title{font-size:15px;font-weight:700;margin:12px 0 6px}
-.qgroup .qcards{margin-bottom:10px}
-.recipe-filters label{font-size:13px;font-weight:700;color:var(--mut)}
-.recipe-filters select{display:block;width:100%;min-height:44px;margin-top:4px;padding:8px;border:1px solid var(--ibd);border-radius:10px;font:inherit;font-size:16px;background:var(--card);color:var(--fg)}
 .filter-result{font-size:13px;color:var(--mut);margin:8px 0}
 #qresult{display:flex;align-items:center;gap:4px;margin:-6px 0 4px}
 .linkbtn{font:inherit;color:var(--acc);background:none;border:0;padding:0 8px;min-height:44px;min-width:44px;text-decoration:underline;cursor:pointer;touch-action:manipulation}

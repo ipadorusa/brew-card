@@ -31,7 +31,7 @@ export function recipeEvidence(text) {
     if (heading) {
       const own = (heading[2].match(/\[(.*)\]/) || [])[1];
       const basis = own || sectionBasis;
-      current = { tag: tagOf(own), label: /로스터리 권장 기반/.test(basis) ? '로스터리 권장 기반' : /기반:|일반 레시피 응용/.test(basis) || SPIN_TAG.test(basis) ? '일반 레시피 응용' : '근거 구분 미기재', basis, reason: '', sources };
+      current = { tag: tagOf(own), label: /로스터리 권장 (?:기반|그대로)/.test(basis) ? '로스터리 권장 기반' : /기반:|일반 레시피 응용/.test(basis) || SPIN_TAG.test(basis) ? '일반 레시피 응용' : '근거 구분 미기재', basis, reason: '', sources };
       result[heading[1]] = current;
     }
     if (!current) continue;

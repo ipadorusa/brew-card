@@ -158,12 +158,15 @@ function renderSub(d, o) {
 }
 
 function openCard(c, hash) {
+  // 카드가 이미 열려 있다가(첫 열기가 아니라) 다른 카드로 바뀐 경우: 같은 문서 안 링크(형제 레시피)·뒤로 가기. 눌린 링크가 사라져 포커스가 body로 가므로 새 카드의 제목으로 옮긴다.
+  const moved = !!cardHash && cardHash !== hash && !$('card').hidden;
   card = c; cardHash = hash; cur = -1; dose = savedDose(hash, c.o.g);
   const o = c.o, d = dripperLabel(c);
   document.title = join([o.b, join([d, o.t], ' ')], ' · ') || '브루 카드';
   $('hTitle').textContent = join([o.b, o.r], ' · ');
   renderSub(d, o);
   showLibBack();
+  renderSibs(hash);
   $('tt').textContent = o.tt ? '총 시간 ' + o.tt : '';
   $('tt').hidden = !o.tt;
   $('adj').textContent = o.a ? '첫 잔 후 조정: ' + o.a : '';
@@ -171,6 +174,60 @@ function openCard(c, hash) {
   draw();
   show('card');
   mark(-1);
+  if (moved) focusTitle();
+}
+function focusTitle() {
+  try { const t = $('hTitle'); t.setAttribute('tabindex', '-1'); t.focus(); } catch (e) { /* 포커스를 못 옮겨도 카드는 열려 있다 */ }
+}
+
+// ---------- 같은 원두의 다른 레시피 ----------
+// 원두 노트(library.js openCard)가 카드로 넘기기 직전 sessionStorage 'sibs'에 남긴 "그 원두의 모든 레시피" 목록(행 이름·ICE/HOT·원두 g·총 시간·구분 태그·카드 주소)을 읽는다.
+// 지금 카드의 주소가 목록 어느 항목의 hash와 같을 때만 보인다(QR로 직접 연 카드·다른 원두의 카드에는 안 나온다. fromLib와 같은 구조).
+// 값은 지우지 않아(다른 레시피로 옮겨도 같은 목록) 읽기 실패·값 없음·깨진 JSON·모양이 다른 항목은 조용히 건너뛰고, 어떤 경우에도 카드 열기를 막지 않는다.
+const SIB_HASH = /^#1\.[\w-]+$/; // 카드 주소(#1.<base64url>)만 링크로 만든다
+const MAX_SIBS = 40;
+function sibsOf(hash) {
+  try {
+    const list = JSON.parse(sessionStorage.getItem('sibs') || 'null');
+    if (!Array.isArray(list)) return null;
+    const items = list
+      .filter((x) => x && typeof x === 'object' && typeof x.row === 'string' && x.row && (x.t === 'ICE' || x.t === 'HOT') && typeof x.hash === 'string' && SIB_HASH.test(x.hash))
+      .slice(0, MAX_SIBS)
+      .map((x) => ({ row: x.row.slice(0, 40), t: x.t, g: num(x.g) ? x.g : null, tt: str(x.tt).slice(0, 30), tag: str(x.tag).slice(0, 40), hash: x.hash }));
+    const here = items.find((x) => x.hash === '#' + hash);
+    return here ? { here, items: items.filter((x) => x.hash !== here.hash) } : null;
+  } catch (e) { return null; }
+}
+// 링크 글자: "ICE 19g · 2:30 · 구분 태그"
+const sibText = (x) => join([x.t + (x.g != null ? ' ' + x.g + 'g' : ''), x.tt, x.tag], ' · ');
+// 링크 주소는 '#1.…' 그대로다: 문서 경로가 /index.html이든 /이든 같은 문서 안 해시 이동이라 hashchange → route()가 이어 받는다.
+function sibRow(label, items) {
+  const row = el('div', 'sib-row');
+  row.append(el('span', 'sib-lbl', label));
+  for (const x of items) { const a = el('a', null, sibText(x)); a.href = x.hash; row.append(a); }
+  return row;
+}
+function renderSibs(hash) {
+  const box = $('sibs');
+  if (!box) return; // 옛 index.html(#sibs 없음)과 새 card.js가 섞여도 카드는 열린다
+  try {
+    box.textContent = '';
+    const s = sibsOf(hash);
+    box.hidden = !s || !s.items.length;
+    if (box.hidden) return;
+    box.append(el('h2', null, '같은 원두의 다른 레시피'));
+    // 같은 드리퍼: 반대 음료(ICE↔HOT)가 먼저, 같은 음료의 다른 레시피(같은 칸에 둘 이상일 때)가 뒤에
+    const same = s.items.filter((x) => x.row === s.here.row).sort((a, b) => (a.t === s.here.t) - (b.t === s.here.t));
+    if (same.length) box.append(sibRow('같은 드리퍼', same));
+    const others = new Map();
+    for (const x of s.items) if (x.row !== s.here.row) others.set(x.row, [...(others.get(x.row) || []), x]);
+    if (others.size) {
+      const more = el('details', 'sib-more');
+      more.append(el('summary', null, '다른 드리퍼'));
+      for (const [row, xs] of others) more.append(sibRow(row, xs));
+      box.append(more);
+    }
+  } catch (e) { box.textContent = ''; box.hidden = true; } // 목록 때문에 카드가 비면 안 된다
 }
 
 // ---------- 원두량 바꾸기 (계산은 brew-core.js scaleCard) ----------
