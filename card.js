@@ -145,12 +145,24 @@ function showLibBack() {
   } catch (e) { /* 링크 없이도 카드는 쓸 수 있다 */ }
 }
 
+// 제목 아래 줄: 드리퍼 이름은 크게, ICE/HOT은 색 칩으로, 레시피 번호는 작게. 값이 비면 그 부분만 뺀다(FORMAT.md의 d·t·id는 선택). 값은 모두 textContent로만 넣는다.
+function renderSub(d, o) {
+  const sub = $('hSub'), t = str(o.t), id = str(o.id), kids = [];
+  if (d) kids.push(el('span', 'dr', d));
+  if (t === 'ICE' || t === 'HOT') kids.push(el('span', 'badge ' + (t === 'ICE' ? 'ice' : 'hot'), t));
+  else if (t) kids.push(el('span', null, t)); // ICE·HOT이 아닌 값도 예전처럼 글자로는 보인다
+  if (id) kids.push(el('span', 'rid', '레시피 ' + id));
+  sub.textContent = '';
+  kids.forEach((k, i) => { if (i) sub.append(' '); sub.append(k); });
+  sub.hidden = !kids.length;
+}
+
 function openCard(c, hash) {
   card = c; cardHash = hash; cur = -1; dose = savedDose(hash, c.o.g);
   const o = c.o, d = dripperLabel(c);
   document.title = join([o.b, join([d, o.t], ' ')], ' · ') || '브루 카드';
   $('hTitle').textContent = join([o.b, o.r], ' · ');
-  $('hSub').textContent = join([d, o.t], ' · ') + (o.id ? `  (레시피 ${o.id})` : '');
+  renderSub(d, o);
   showLibBack();
   $('tt').textContent = o.tt ? '총 시간 ' + o.tt : '';
   $('tt').hidden = !o.tt;

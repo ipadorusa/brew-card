@@ -56,6 +56,7 @@ nav.tabs a[aria-current=page]{color:var(--fg);border-bottom-color:var(--acc)}
 .recipe-choice{min-width:0;border:1px solid var(--line);border-radius:14px;background:var(--card);overflow:hidden}
 .recipe-choice .qcard{width:100%;border:0;border-radius:0}
 .evidence-label{grid-column:2;font-size:12px;font-weight:600;color:var(--mut)}
+.qcard .vtag{grid-column:2;font-size:12px;font-weight:600;color:var(--mut)}
 .recipe-evidence{border-top:1px solid var(--line);padding:0 12px}
 .recipe-evidence summary{padding:10px 0;min-height:44px;font-size:13px;color:var(--acc);cursor:pointer}
 .recipe-evidence p,.recipe-evidence li{font-size:13px}
@@ -106,12 +107,14 @@ details.sec>summary::-webkit-details-marker{display:none}
 details.sec>summary::before{content:"▸";color:var(--mut);transition:transform .15s}
 details.sec[open]>summary::before{transform:rotate(90deg)}
 details.sec[open]{padding-bottom:10px}
+.doc .sec-note{font-size:13px;color:var(--mut);margin:0 0 8px}
 .cardbtn{font:inherit;font-size:13px;font-weight:700;border-radius:999px;border:1.5px solid var(--btn);background:transparent;color:var(--fg);padding:2px 12px;min-height:44px;cursor:pointer}
 .form label{display:block;font-weight:700;margin:14px 0 4px}
 .form input,.form textarea,.form select{width:100%;font:inherit;font-size:16px;padding:10px 12px;border-radius:12px;border:1px solid var(--ibd);background:var(--card);color:var(--fg)}
 .form .help{color:var(--mut);font-size:14px;margin:4px 0 0}
 .btn{font:inherit;font-weight:700;min-height:46px;padding:8px 18px;border-radius:12px;border:2px solid var(--btn);background:var(--btn);color:var(--btnfg);cursor:pointer}
 .btn.ghost{background:transparent;color:var(--fg)}
+.btn.block{display:block;width:100%;min-height:56px;margin:12px 0 4px;font-size:17px;line-height:1.3;text-align:center;touch-action:manipulation}
 .row{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0 0}
 .steps{padding-left:22px}
 .steps li{margin:4px 0}

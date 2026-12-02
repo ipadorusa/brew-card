@@ -594,8 +594,10 @@ function md(text, dir) {
   return out;
 }
 
-// ## 단위로 접는 섹션을 만든다. open(heading) 이 true면 펼친다.
-function mdSections(text, dir, open, afterIntro = '') {
+// ## 단위로 접는 섹션을 만든다. section(제목, 본문 줄들)은 펼침 여부(true/false)나 { open, title, note }를 돌려준다.
+// title은 접힌 줄에 보일 제목(없으면 원래 제목), note는 펼쳤을 때 본문 맨 앞에 작은 글씨로 보일 한 줄이다.
+// data-key(원래 제목)는 다시 그릴 때 사용자가 펼치거나 접은 섹션을 되살리는 열쇠, data-default(1|0)는 그릴 때의 기본 열림이다.
+function mdSections(text, dir, section, afterIntro = '') {
   const lines = text.split(/\r?\n/);
   const parts = [{ head: null, body: [] }];
   for (const l of lines) {
@@ -603,10 +605,45 @@ function mdSections(text, dir, open, afterIntro = '') {
     else parts[parts.length - 1].body.push(l);
   }
   return parts.map((p) => {
-    const body = md(p.body.join('\n'), dir);
-    if (p.head == null) return body + afterIntro;
-    return `<details class="sec"${open(p.head) ? ' open' : ''}><summary><h2>${inline(p.head, dir)}</h2></summary>${body}</details>`;
+    if (p.head == null) return md(p.body.join('\n'), dir) + afterIntro;
+    const r = section(p.head, p.body);
+    const o = r && typeof r === 'object' ? r : { open: !!r };
+    const note = o.note ? `<p class="sec-note">${inline(o.note, dir)}</p>` : '';
+    return `<details class="sec" data-key="${esc(p.head)}" data-default="${o.open ? 1 : 0}"${o.open ? ' open' : ''}><summary><h2>${inline(o.title || p.head, dir)}</h2></summary>${note}${md(p.body.join('\n'), dir)}</details>`;
   }).join('');
+}
+
+// 원두 상세의 섹션 접기. 브루 카드가 위에 있으니 아래 "레시피"는 자세히 볼 때만 펴고, 기록이 없는 "추출 기록"은 접는다.
+// 레시피 섹션: 접힌 제목은 "자세한 레시피 N개", 제목의 괄호 설명(… 기반: …)은 본문 첫 줄 작은 글씨로. 카드가 하나도 없거나(0장) 못 읽은 블록이 있으면(skips) 카드가 대신 보여 주지 못하니 펴 둔다.
+const RECIPE_HEAD = /^(?:\d+\.\s*)?레시피/;
+const LOG_HEAD = /^(?:\d+\.\s*)?추출 기록/;
+function beanSection(head, lines, bean) {
+  if (RECIPE_HEAD.test(head)) {
+    const open = !bean.recipes.length || bean.skips.length > 0;
+    const count = lines.filter((l) => /^###\s+\d+-\d+\./.test(l)).length;
+    const m = /^(?:\d+\.\s*)?레시피\s*(?:[(（](.*)[)）])?\s*$/.exec(head);
+    return m && count ? { open, title: `자세한 레시피 ${count}개`, note: m[1] || '' } : { open };
+  }
+  // 추출 기록: 내용이 있는 표 행이 하나라도 있을 때만 펴 둔다(머리글만 있는 빈 표는 접는다).
+  if (LOG_HEAD.test(head)) return { open: tablesIn(lines).some((t) => t.rows.some((r) => r.some((c) => c.replace(/[-—–\s]/g, '')))) };
+  return false;
+}
+
+// 다시 그리기 전후로 사용자가 펼치거나 접은 섹션을 이어 간다: 그리기 전에 열쇠(제목) → 열림을 모아 두고, 그린 뒤 같은 열쇠에 되돌린다.
+// 사용자가 바꾼 것(지금 열림이 그릴 때의 기본값 data-default와 다른 섹션)만 모은다. 건드리지 않은 섹션은 새 기본값을 따라, 동기화로 추출 기록에 첫 행이 생기거나 skips가 생기면 그에 맞게 열린다.
+function sectionStates() {
+  const states = new Map();
+  try {
+    for (const d of view.querySelectorAll('details.sec')) {
+      const def = d.dataset.default;
+      if (def !== undefined && !!d.open !== (def === '1')) states.set(d.dataset.key, !!d.open);
+    }
+  } catch { /* 없으면 기본값 */ }
+  return states;
+}
+function restoreSections(states) {
+  if (!states?.size) return;
+  for (const d of view.querySelectorAll('details.sec')) if (states.has(d.dataset.key)) d.open = states.get(d.dataset.key);
 }
 
 // ---------- 브루 카드 ----------
@@ -628,7 +665,27 @@ async function openCard(obj) {
   location.href = url;
 }
 
-const grind = (c, z) => { const a = Array.isArray(c) ? c : [c]; return `C${a.join('~')} / ZP6 ${z || a.map(zp6Of).join('~')}`; };
+// 분쇄 표기: card.js grindText와 같은 모양("코만단테 N클릭 ≈ Mµm (ZP6 x.y)"). brew-core.js에 새로 내보내지 않고 이 파일 안에 둔다
+// (첫 방문 때 새 library.js와 옛 brew-core.js가 섞여도 가져오기 오류로 화면이 비지 않게).
+const isNumber = (v) => typeof v === 'number' && Number.isFinite(v);
+const r1 = (x) => String(Math.round(x * 10) / 10);
+function grind(c, z) {
+  const a = Array.isArray(c) ? [c[0], c.length > 1 ? c[1] : c[0]] : [c, c];
+  if (!isNumber(a[0]) || !isNumber(a[1])) return '분쇄 정보 없음';
+  const f = (fn) => (a[0] === a[1] ? fn(a[0]) : fn(a[0]) + '~' + fn(a[1]));
+  return `코만단테 ${f(String)}클릭 ≈ ${f((x) => r1(x * 30))}µm (ZP6\u00a0${z || f(zp6Of)})`; // \u00a0: 이름과 값 사이에서 줄이 안 바뀌게
+}
+
+// 브루 카드 묶음(드리퍼 family)을 보이는 순서. 목록에 없는 묶음은 처음 나온 순서로 뒤에 둔다. dripperChoice의 반환값은 그대로 두고 화면에서만 정렬한다.
+const FAMILY_ORDER = ['V60', 'OREA O1', '그레이카노', 'SOLO'];
+const familyRank = (family) => { const k = FAMILY_ORDER.indexOf(family); return k < 0 ? FAMILY_ORDER.length : k; };
+
+// 종류 select에 보이는 글자(value·저장값·카드 표기는 그대로). 밸브가 있는지 한눈에 알 수 있게 한다.
+const VARIANT_LABELS = new Map([['V60 Switch', 'V60 Switch · 밸브'], ['V60 네오 스위치', 'V60 네오 스위치 · 밸브'], ['V60', 'V60 · 드립'], ['SOLO SPIN', 'SOLO SPIN · 밸브']]);
+const variantLabel = (variant) => VARIANT_LABELS.get(variant) || variant;
+
+// "카드로 보기" 버튼은 이름이 모두 같으니, 소리로 들을 이름에 번호·드리퍼·음료(와 같은 이름 카드의 구분 태그)를 넣는다.
+const cardButtonLabel = (r, variant, tag = '') => ['레시피', r.id, variant, r.t, tag, '카드로 보기'].filter(Boolean).join(' ');
 
 // ---------- 로스팅 후 경과일 (계산은 brew-core.js roastAge) ----------
 
@@ -801,7 +858,7 @@ async function showBean(name, opts = {}) {
   const bean = parseBeanText(text);
   const byId = new Map(bean.recipes.map((r) => [r.id, r]));
   const evidence = recipeEvidence(text);
-  // 드리퍼 묶음(V60 · SOLO 등)과 그 안의 종류(V60 / V60 Switch, SOLO / SOLO SPIN). 묶음은 처음 나온 순서, 묶음 안은 종류 순서 → ICE 먼저.
+  // 드리퍼 묶음(V60 · SOLO 등)과 그 안의 종류(V60 / V60 Switch, SOLO / SOLO SPIN). 묶음 안은 종류가 처음 나온 순서 → ICE 먼저.
   const choice = new Map(bean.recipes.map((r) => [r.id, dripperChoice(r, evidence[r.id]?.basis)]));
   const byFamily = new Map(); // 묶음 → { variants: 종류(처음 나온 순서), items: 카드 }
   for (const r of bean.recipes) {
@@ -814,9 +871,18 @@ async function showBean(name, opts = {}) {
   for (const g of byFamily.values()) {
     g.items.sort((a, b) => g.variants.indexOf(choice.get(a.id).variant) - g.variants.indexOf(choice.get(b.id).variant) || (a.t === b.t ? 0 : a.t === 'ICE' ? -1 : 1));
   }
-  const families = [...byFamily.keys()];
+  // 묶음은 정해진 순서(V60 → OREA O1 → 그레이카노 → SOLO), 목록에 없는 묶음은 처음 나온 순서로 뒤에(정렬은 안정적이다). 드리퍼 select도 같은 순서다.
+  const families = [...byFamily.keys()].sort((a, b) => familyRank(a) - familyRank(b));
   const variantsOf = (family) => byFamily.get(family)?.variants || [];
   const groups = families.map((family) => ({ family, items: byFamily.get(family).items }));
+  // 한 원두 안에서 (종류, ICE/HOT)이 같은 카드가 둘 이상일 때만 제목 대괄호 앞머리 태그를 보여 가른다.
+  const nameKey = (r) => `${choice.get(r.id).variant}\u0000${r.t}`;
+  const nameCount = new Map();
+  for (const r of bean.recipes) nameCount.set(nameKey(r), (nameCount.get(nameKey(r)) || 0) + 1);
+  const variantTag = (r) => (nameCount.get(nameKey(r)) > 1 ? evidence[r.id]?.tag || '' : '');
+  // 기본 레시피 큰 버튼: 필터와 무관하게 늘 기본 카드를 연다. 카드가 하나도 없으면 만들지 않는다.
+  const def = byId.get(bean.default);
+  const defaultButton = def ? `<button type="button" class="btn block" id="defaultCard">${esc(`기본 레시피 열기 · ${choice.get(def.id).variant} ${def.t} ${def.g}g`)}</button>` : '';
   const history = selectedBag(text, name);
   const age = history.errors.length ? null : bagAge(history.bag);
   const sale = saleStatus(text);
@@ -830,6 +896,7 @@ async function showBean(name, opts = {}) {
     ${reorder}
   </section>`;
   const quick = bags + ageMsg + saleMsg + (bean.recipes.length ? `
+    ${defaultButton}
     <div class="qhead"><h2>브루 카드</h2><span>눌러서 폰용 카드로 열어요</span></div>
     <div class="recipe-filters" role="group" aria-label="브루 카드 필터">
       <label>드리퍼<select id="recipeDripper"><option value="">전체 드리퍼</option>${families.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join('')}</select></label>
@@ -845,13 +912,17 @@ async function showBean(name, opts = {}) {
         <span class="g">${esc(String(r.g))}g</span>
         <span class="t">${esc(choice.get(r.id).variant)} <span class="badge ${r.t === 'ICE' ? 'ice' : 'hot'}">${esc(r.t)}</span>${r.id === bean.default ? ' <span class="badge ok">기본</span>' : ''}</span>
         <span class="s">${esc(r.id)} · ${esc(grind(r.c, r.z))} · ${esc(String(r.T))}℃${r.ra ? ' · ' + esc(r.ra) : ''}</span>
+        ${variantTag(r) ? `<span class="vtag">${esc(variantTag(r))}</span>` : ''}
         <span class="evidence-label">${esc(evidence[r.id]?.label || '근거 구분 미기재')}</span>
       </button>
       <details class="recipe-evidence"><summary>근거 보기</summary>${md([evidence[r.id]?.basis || '레시피에 근거 구분이 적혀 있지 않아요.', evidence[r.id]?.reason || '', ...(evidence[r.id]?.sources || [])].join('\n\n'), 'beans')}</details>
       </div>`).join('')}</div>
     </section>`).join('')}` : '');
   const bodyText = history.start < 0 ? text : text.split(/\r?\n/).filter((_, k) => k < history.start || k >= history.end).join('\n');
-  view.innerHTML = `<a class="back" href="#/">← 원두</a><article class="doc">${mdSections(compactSources(withoutHeaderNote(bodyText)), 'beans', (h) => /^(\d+\.\s*)?(레시피|추출 기록)/.test(h), quick)}</article>`;
+  // 같은 화면을 다시 그리는 것이면(동기화·봉투 바꾸기) 그리기 전에 사용자가 펼치거나 접은 섹션을 모아 둔다.
+  const states = state.restore?.hash === location.hash ? sectionStates() : null;
+  view.innerHTML = `<a class="back" href="#/">← 원두</a><article class="doc">${mdSections(compactSources(withoutHeaderNote(bodyText)), 'beans', (h, lines) => beanSection(h, lines, bean), quick)}</article>`;
+  restoreSections(states); // 스크롤 복원(restoreY)보다 먼저: 접힘이 같아야 쪽 높이가 그대로라 위치가 잘리지 않는다
   noteRendered(path, text);
   // 원두 이름이 정해졌으니 탭 제목에 쓴다(다시 그리기만 하는 background면 건너뛴다)
   const headline = /^#\s+(.+?)\s*#*\s*$/m.exec(text);
@@ -859,6 +930,7 @@ async function showBean(name, opts = {}) {
   if (history.start >= 0 && !history.errors.length) $('bagSelect').addEventListener('change', async (e) => {
     if (seq !== screen) return; // 다른 화면으로 옮겨 가는 중이면 이 원두를 다시 그리지 않는다
     save(`bag:${cfg().repo}:${name}`, e.target.value);
+    state.restore = { hash: location.hash, y: 0 }; // 펼쳐 둔 섹션은 그대로 두고 위치는 예전처럼 맨 위
     await showBean(name);
     if (seq === screen) $('bagSelect')?.focus();
   });
@@ -869,7 +941,7 @@ async function showBean(name, opts = {}) {
     const fillVariants = () => {
       const vs = dripper.value ? variantsOf(dripper.value) : [];
       variantBox.hidden = vs.length < 2;
-      variant.innerHTML = vs.length < 2 ? '' : `<option value="">${esc(dripper.value)} 전체</option>${vs.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('')}`;
+      variant.innerHTML = vs.length < 2 ? '' : `<option value="">${esc(dripper.value)} 전체</option>${vs.map((v) => `<option value="${esc(v)}">${esc(variantLabel(v))}</option>`).join('')}`;
       variant.value = '';
     };
     // 예전 형식(variant 키 없음)의 저장값은 카드의 드리퍼 표기(d)와 같은 카드만 보여 줬다. 같은 카드가 한 종류뿐이면 그 종류로, 여러 종류(SOLO와 SPIN)면 묶음 전체로 옮긴다. 이 원두에 없으면 전체로 되돌린다.
@@ -899,11 +971,13 @@ async function showBean(name, opts = {}) {
     filter();
   }
   for (const b of view.querySelectorAll('.qcard')) b.addEventListener('click', () => openCard(byId.get(b.dataset.id)));
+  $('defaultCard')?.addEventListener('click', () => openCard(byId.get(bean.default)));
   for (const h of view.querySelectorAll('.doc h3')) {
     const id = (/^(\d+-\d+)\./.exec(h.textContent.trim()) || [])[1];
     if (!id || !byId.has(id)) continue;
     const btn = document.createElement('button');
     btn.type = 'button'; btn.className = 'cardbtn'; btn.textContent = '카드로 보기';
+    btn.setAttribute('aria-label', cardButtonLabel(byId.get(id), choice.get(id).variant, variantTag(byId.get(id))));
     btn.addEventListener('click', () => openCard(byId.get(id)));
     h.append(btn);
   }

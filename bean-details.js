@@ -4,6 +4,16 @@ import { splitRow, tablesIn, roastAge } from './brew-core.js';
 // SOLO SPIN(밸브) 레시피 제목의 대괄호 접두사. FORMAT.md의 "원두 파일 제목 규칙"과 같다.
 const SPIN_TAG = /^SPIN 밸브\s*·/;
 
+// 같은 드리퍼·ICE/HOT 카드가 여럿일 때 카드를 가르는 짧은 이름. 제목 대괄호 `[<태그> · 기반: …]`의 첫 ` · ` 앞 조각이다.
+// 조각에 `:`가 있으면 근거 문장이고, 14자를 넘으면 설명이라 태그로 보지 않는다. `SPIN 밸브`는 SOLO 종류 표지(SPIN_TAG)라 태그가 아니다.
+// 근거 구분 문구(`[일반 레시피 응용]`·`[로스터리 권장 기반]`)나 근거 설명(`[v60.md H3 조정]`)도 태그가 아니다: `기반|응용|조정`이 든 조각은 뺀다.
+const TAG_MAX = 14;
+const BASIS_WORDS = /기반|응용|조정/;
+function tagOf(basis) {
+  const piece = (basis || '').split(' · ')[0].trim();
+  return piece && !/[:：]/.test(piece) && !BASIS_WORDS.test(piece) && [...piece].length <= TAG_MAX && piece !== 'SPIN 밸브' ? piece : '';
+}
+
 export function recipeEvidence(text) {
   const sources = [];
   const result = {};
@@ -19,8 +29,9 @@ export function recipeEvidence(text) {
     if (!recipeSection) continue;
     const heading = /^###\s+(\d+-\d+)\.\s+.*?·\s*(?:HOT|ICE)\b(.*)$/.exec(line);
     if (heading) {
-      const basis = (heading[2].match(/\[(.*)\]/) || [])[1] || sectionBasis;
-      current = { label: /로스터리 권장 기반/.test(basis) ? '로스터리 권장 기반' : /기반:|일반 레시피 응용/.test(basis) || SPIN_TAG.test(basis) ? '일반 레시피 응용' : '근거 구분 미기재', basis, reason: '', sources };
+      const own = (heading[2].match(/\[(.*)\]/) || [])[1];
+      const basis = own || sectionBasis;
+      current = { tag: tagOf(own), label: /로스터리 권장 기반/.test(basis) ? '로스터리 권장 기반' : /기반:|일반 레시피 응용/.test(basis) || SPIN_TAG.test(basis) ? '일반 레시피 응용' : '근거 구분 미기재', basis, reason: '', sources };
       result[heading[1]] = current;
     }
     if (!current) continue;
